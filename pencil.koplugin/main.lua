@@ -9,6 +9,7 @@ local Blitbuffer = require("ffi/blitbuffer")
 local DataStorage = require("datastorage")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
+local PencilCoords = require("lib/coords")
 local PencilGeometry = require("lib/geometry")
 local Screen = Device.screen
 local InfoMessage = require("ui/widget/infomessage")
@@ -429,18 +430,14 @@ function Pencil:takeSnapshot()
 end
 
 -- Map a bridge point (screen px) through a snapshot.
--- Returns page, x, y (screen coords for now; nil when unmappable).
+-- Paging: page-space coordinates (zoom/rotation-proof storage).
+-- Rolling: screen coordinates (pencil's original model, xpointer-anchored).
+-- Returns page, x, y, zoom (zoom nil for rolling; all nil when unmappable).
 function Pencil:mapPenPoint(snap, x_s, y_s)
     if snap.mode == "rolling" then
-        return snap.page, x_s, y_s
+        return snap.page, x_s, y_s, nil
     end
-    local y = y_s
-    for _i, st in ipairs(snap.states) do
-        if y < st.va_h + st.off_y then
-            return st.page, x_s, y_s
-        end
-        y = y - st.va_h - snap.gap
-    end
+    return PencilCoords.screenToPage(snap, x_s, y_s)
 end
 
 -- Compare the live view geometry against the pen session's snapshot.
@@ -582,11 +579,12 @@ function Pencil:ingestBatch()
         return
     end
     for _i, s in ipairs(batch) do
-        local pts, page = {}, nil
+        local pts, page, zoom = {}, nil, nil
         for _j, p in ipairs(s.points or {}) do
-            local pg, x, y = self:mapPenPoint(snap, p[1], p[2])
+            local pg, x, y, z = self:mapPenPoint(snap, p[1], p[2])
             if pg then
                 page = page or pg
+                zoom = zoom or z
                 -- strokes crossing a page boundary keep the first page's part
                 if pg == page then
                     table.insert(pts, { x = x, y = y, p = p[3] })
@@ -594,11 +592,18 @@ function Pencil:ingestBatch()
             end
         end
         if page and #pts > 0 then
+            local space = snap.mode == "paging" and "page" or nil
             if s.eraser then
-                self:applyEraserPath(page, pts)
+                self:applyEraserPath(page, pts, space, zoom)
             else
                 self:startRawStroke(page)
                 self.current_stroke.points = pts
+                if space == "page" and zoom then
+                    -- page-space storage: divide the zoom out of the width
+                    -- too, so the stroke scales with the page when rendered
+                    self.current_stroke.coord_space = "page"
+                    self.current_stroke.width = self.current_stroke.width / zoom
+                end
                 self:endRawStroke()
             end
         end
@@ -606,10 +611,16 @@ function Pencil:ingestBatch()
 end
 
 -- Erase along a bridge-delivered eraser path: one undo entry per path.
-function Pencil:applyEraserPath(page, pts)
+-- Points and threshold are in the stroke storage space of the document type
+-- (page space for paging, screen space for rolling).
+function Pencil:applyEraserPath(page, pts, space, zoom)
+    local threshold = self.tool_settings[TOOL_ERASER].width
+    if space == "page" and zoom then
+        threshold = threshold / zoom
+    end
     local all_deleted = {}
     for _i, pt in ipairs(pts) do
-        local deleted = self:eraseAtPoint(pt.x, pt.y, page)
+        local deleted = self:eraseAtPoint(pt.x, pt.y, page, threshold, space)
         if deleted then
             for _j, stroke in ipairs(deleted) do
                 table.insert(all_deleted, stroke)
@@ -1710,6 +1721,9 @@ end
 -- so we wait past the GROUP_TIME_THRESHOLD_S merge window before capturing a
 -- fresh stroke. Backfill uses a shorter delay since no merges are pending.
 function Pencil:scheduleGroupImageCapture(group, delay)
+    -- Rolling docs only: on paging, page-space strokes survive rotation by
+    -- transform, so no capture/badge fallback is needed.
+    if not self.ui.rolling then return end
     if not group or not group.id then return end
     self.pending_image_captures = self.pending_image_captures or {}
 
@@ -1998,6 +2012,7 @@ end
 -- so the page has fully rendered before we ask ReaderView to repaint into
 -- our offscreen, but no merge-window wait since the group is already final.
 function Pencil:backfillMissingImages()
+    if not self.ui.rolling then return end
     local page = self:getCurrentPage()
     for _, group in ipairs(self.annotation_groups or {}) do
         if self:getGroupCurrentPage(group) == page and not group.image_path then
@@ -2193,9 +2208,13 @@ function Pencil:isPointNearStroke(px, py, stroke, threshold)
     return PencilGeometry.isPointNearStroke(px, py, stroke, threshold)
 end
 
--- Erase strokes at a given point
+-- Erase strokes at a given point.
+-- x/y/threshold must be in `coord_space` ("page" or nil for screen); only
+-- strokes stored in the same space are compared - a page-space eraser point
+-- can't be meaningfully tested against a legacy screen-space stroke (those
+-- can still be removed via "Clear page strokes").
 -- Returns array of deleted strokes (for undo), or nil if none
-function Pencil:eraseAtPoint(x, y, page)
+function Pencil:eraseAtPoint(x, y, page, threshold, coord_space)
     -- Only erase strokes on the current page
     if self.input_debug_mode then
         self:writeDebugLog(string.format("ERASE: searching %d strokes at (%d, %d)",
@@ -2209,7 +2228,7 @@ function Pencil:eraseAtPoint(x, y, page)
         return nil
     end
 
-    local eraser_width = self.tool_settings[TOOL_ERASER].width
+    local eraser_width = threshold or self.tool_settings[TOOL_ERASER].width
     local deleted = {}
     local indices_to_remove = {}
 
@@ -2219,7 +2238,7 @@ function Pencil:eraseAtPoint(x, y, page)
     if page_indices then
         for _, i in ipairs(page_indices) do
             local stroke = self.strokes[i]
-            if stroke then
+            if stroke and stroke.coord_space == coord_space then
                 if self.input_debug_mode and stroke.points and #stroke.points > 0 then
                     local min_x, max_x, min_y, max_y = stroke.points[1].x, stroke.points[1].x, stroke.points[1].y, stroke.points[1].y
                     for _, pt in ipairs(stroke.points) do
@@ -2259,14 +2278,20 @@ function Pencil:eraseAtPoint(x, y, page)
     return nil
 end
 
--- Render a complete stroke
-function Pencil:renderStroke(bb, stroke)
+-- Render a complete stroke.
+-- tf (optional) = {off_x, off_y, zoom}: page-space -> screen affine for
+-- strokes stored in page coordinates. Without tf, points are painted as-is
+-- (screen-space strokes).
+function Pencil:renderStroke(bb, stroke, tf)
     if not stroke.points or #stroke.points < 1 then
         return
     end
 
     local tool = stroke.tool or TOOL_PEN
     local width = stroke.width or self.tool_settings[tool].width or 3
+    if tf then
+        width = math.max(1, math.floor(width * tf.zoom + 0.5))
+    end
 
     -- Get color directly (it's already a Blitbuffer color)
     local color = stroke.color or self.tool_settings[tool].color or Blitbuffer.COLOR_BLACK
@@ -2286,17 +2311,59 @@ function Pencil:renderStroke(bb, stroke)
     if #stroke.points == 1 then
         -- Single point (dot)
         local p = stroke.points[1]
+        local px, py = p.x, p.y
+        if tf then
+            px = tf.off_x + px * tf.zoom
+            py = tf.off_y + py * tf.zoom
+        end
+        px = math.floor(px + 0.5)
+        py = math.floor(py + 0.5)
         local half_w = math.floor(width / 2)
-        bb:paintRectRGB32(p.x - half_w, p.y - half_w, width, width, color)
+        bb:paintRectRGB32(px - half_w, py - half_w, width, width, color)
     else
         -- Multiple points - draw line segments
         for i = 2, #stroke.points do
             local p1 = stroke.points[i - 1]
             local p2 = stroke.points[i]
+            local x1, y1, x2, y2 = p1.x, p1.y, p2.x, p2.y
+            if tf then
+                x1 = tf.off_x + x1 * tf.zoom
+                y1 = tf.off_y + y1 * tf.zoom
+                x2 = tf.off_x + x2 * tf.zoom
+                y2 = tf.off_y + y2 * tf.zoom
+            end
             if is_highlighter then
-                self:drawHighlighterSegment(bb, p1.x, p1.y, p2.x, p2.y, width, color)
+                self:drawHighlighterSegment(bb, x1, y1, x2, y2, width, color)
             else
-                self:drawLineSegment(bb, p1.x, p1.y, p2.x, p2.y, width, color)
+                self:drawLineSegment(bb, x1, y1, x2, y2, width, color)
+            end
+        end
+    end
+end
+
+-- Paint strokes for paged documents (PDF/DjVu): page-space strokes are
+-- projected through the live view transform, so they follow zoom, rotation
+-- and scroll. Legacy screen-space strokes (files from the Kobo version)
+-- render at their recorded pixels. The rotation-badge/image system is not
+-- needed here - the transform handles rotation - so it is skipped entirely.
+function Pencil:paintPagingStrokes(bb, x, y)
+    local live = self:takeSnapshot()
+    for _i, page in ipairs(self.view:getCurrentPageList()) do
+        local page_indices = self.page_strokes[page]
+        if page_indices then
+            local off_x, off_y, zoom = PencilCoords.pageTransform(live, page)
+            if off_x then
+                local tf = { off_x = x + off_x, off_y = y + off_y, zoom = zoom }
+                for _j, idx in ipairs(page_indices) do
+                    local stroke = self.strokes[idx]
+                    if stroke then
+                        if stroke.coord_space == "page" then
+                            self:renderStroke(bb, stroke, tf)
+                        else
+                            self:renderStroke(bb, stroke)
+                        end
+                    end
+                end
             end
         end
     end
@@ -2309,6 +2376,10 @@ end
 -- group's strokes deliberately onto the captured page background.
 function Pencil:paintTo(bb, x, y)
     if self._capturing then return end
+
+    if self.ui.paging then
+        return self:paintPagingStrokes(bb, x, y)
+    end
 
     local page = self:getCurrentPage()
     local current_rot = Screen:getRotationMode()
@@ -2491,6 +2562,7 @@ function Pencil:strokeToSaveable(stroke)
         datetime = stroke.datetime,
         points = stroke.points,
         color_name = stroke.color_name,  -- Save color name for persistence
+        coord_space = stroke.coord_space,  -- "page" or nil (screen space)
     }
 end
 
@@ -2519,6 +2591,7 @@ function Pencil:strokeFromSaved(saved)
         alpha = saved.alpha or tool_settings.alpha,
         datetime = saved.datetime,
         points = saved.points,
+        coord_space = saved.coord_space,
     }
 end
 
@@ -2558,7 +2631,10 @@ function Pencil:saveStrokes()
     -- image_rotation fields on annotation groups; older readers can ignore
     -- those fields and continue to use the strokes directly.
     local data = {
-        version = 3,
+        -- v4: strokes may carry coord_space = "page" (page-space points and
+        -- width, paging docs). Absent coord_space = legacy screen space, so
+        -- v3 files from the Kobo version load and render unchanged.
+        version = 4,
         strokes = saveable_strokes,
         annotation_groups = self.annotation_groups,
     }
