@@ -885,6 +885,50 @@ function Pencil:addToMainMenu(menu_items)
                 },
             },
             {
+                text_func = function()
+                    return T(_("Stroke width: %1"), self.tool_settings[TOOL_PEN].width)
+                end,
+                sub_item_table_func = function()
+                    local items = {}
+                    for _i, w in ipairs(self.available_widths) do
+                        table.insert(items, {
+                            text = tostring(w.width),
+                            checked_func = function()
+                                return self.tool_settings[TOOL_PEN].width == w.width
+                            end,
+                            callback = function()
+                                -- takes effect at the next pen session:
+                                -- closing this menu resumes the pen, which
+                                -- re-sends the stroke config to the bridge
+                                self:setPenWidth(w.width)
+                            end,
+                        })
+                    end
+                    return items
+                end,
+            },
+            {
+                text_func = function()
+                    return T(_("Pen color: %1"), self.tool_settings[TOOL_PEN].color_name or "Black")
+                end,
+                sub_item_table_func = function()
+                    local items = {}
+                    for _i, c in ipairs(self.available_colors) do
+                        table.insert(items, {
+                            text = c.name,
+                            checked_func = function()
+                                return self.tool_settings[TOOL_PEN].color_name == c.name
+                            end,
+                            callback = function()
+                                self:setPenColor(c.color, c.name)
+                            end,
+                        })
+                    end
+                    return items
+                end,
+                separator = true,
+            },
+            {
                 text = _("Undo last stroke"),
                 callback = function()
                     self:undoLastStroke()
