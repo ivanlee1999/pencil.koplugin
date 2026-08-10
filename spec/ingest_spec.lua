@@ -52,7 +52,11 @@ local function makePencil(snap)
             local page = self.current_stroke.page
             self.page_strokes[page] = self.page_strokes[page] or {}
             table.insert(self.page_strokes[page], #self.strokes)
-            table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
+            table.insert(self.undo_stack, {
+                type = "add",
+                stroke_idx = #self.strokes,
+                stroke = self.current_stroke,
+            })
         end
         self.current_stroke = nil
     end
@@ -61,50 +65,58 @@ local function makePencil(snap)
         self.deferred_work_scheduled = self.deferred_work_scheduled + 1
     end
 
-    function pencil:eraseAtPoint(x, y, page, threshold, coord_space)
-        local deleted = {}
-        local keep = {}
-        for _, stroke in ipairs(self.strokes) do
-            local hit = false
-            if stroke.page == page and stroke.coord_space == coord_space then
-                for _, p in ipairs(stroke.points) do
-                    local dx, dy = p.x - x, p.y - y
-                    if dx * dx + dy * dy <= threshold * threshold then
-                        hit = true
-                        break
-                    end
-                end
-            end
-            if hit then
-                table.insert(deleted, stroke)
-            else
-                table.insert(keep, stroke)
+    function pencil:isPointNearStroke(x, y, stroke, threshold)
+        for _, p in ipairs(stroke.points) do
+            local dx, dy = p.x - x, p.y - y
+            if dx * dx + dy * dy <= threshold * threshold then
+                return true
             end
         end
-        if #deleted == 0 then return nil end
-        self.strokes = keep
-        return deleted
+        return false
     end
+
+    function pencil:rebuildPageIndex()
+        self.page_strokes = {}
+        for i, stroke in ipairs(self.strokes) do
+            local page = stroke.page
+            self.page_strokes[page] = self.page_strokes[page] or {}
+            table.insert(self.page_strokes[page], i)
+        end
+    end
+
+    function pencil:rebuildAnnotationGroups() end
 
     function pencil:applyEraserPath(page, pts, space, zoom)
         local threshold = self.tool_settings[TOOL_ERASER].width
         if space == "page" and zoom then
             threshold = threshold / zoom
         end
-        local all_deleted = {}
-        for _, pt in ipairs(pts) do
-            local deleted = self:eraseAtPoint(pt.x, pt.y, page, threshold, space)
-            if deleted then
-                for _, stroke in ipairs(deleted) do
-                    table.insert(all_deleted, stroke)
+        local page_indices = self.page_strokes and self.page_strokes[page] or nil
+        if not page_indices then return end
+        local hit_list = {}
+        for _, i in ipairs(page_indices) do
+            local stroke = self.strokes[i]
+            if stroke and stroke.coord_space == space then
+                for _, pt in ipairs(pts) do
+                    if self:isPointNearStroke(pt.x, pt.y, stroke, threshold) then
+                        table.insert(hit_list, i)
+                        break
+                    end
                 end
             end
         end
-        if #all_deleted > 0 then
-            table.insert(self.undo_stack, { type = "delete", strokes = all_deleted })
-            self:scheduleDeferredWork()
-            self._erase_dirty = true
+        if #hit_list == 0 then return end
+        local all_deleted = {}
+        table.sort(hit_list, function(a, b) return a > b end)
+        for _, idx in ipairs(hit_list) do
+            table.insert(all_deleted, self.strokes[idx])
+            table.remove(self.strokes, idx)
         end
+        self:rebuildPageIndex()
+        self:rebuildAnnotationGroups()
+        table.insert(self.undo_stack, { type = "delete", strokes = all_deleted })
+        self:scheduleDeferredWork()
+        self._erase_dirty = true
     end
 
     -- ingestBatch's core, minus the android/rapidjson plumbing: takes the
@@ -179,7 +191,9 @@ describe("ingestBatch", function()
         assert.equals(50, stroke.points[1].x)   -- 100 / zoom 2
         assert.equals(100, stroke.points[1].y)
         assert.equals(0.5, stroke.points[1].p)  -- pressure carried through
-        assert.same({ type = "add", stroke_idx = 1 }, pencil.undo_stack[1])
+        assert.equals("add", pencil.undo_stack[1].type)
+        assert.equals(1, pencil.undo_stack[1].stroke_idx)
+        assert.equals(stroke, pencil.undo_stack[1].stroke)  -- identity for stable undo
         assert.same({ 1 }, pencil.page_strokes[7])
     end)
 
@@ -243,6 +257,8 @@ describe("ingestBatch", function()
             page = 7, tool = TOOL_PEN, width = 4,
             points = { { x = 50, y = 100 } },
         })
+        pencil:rebuildPageIndex()  -- make sure the space filter, not a
+                                   -- missing index, is what protects it
         pencil:ingestDecodedBatch({
             { eraser = true, points = { { 100, 200, 1 } } },  -- page coords 50,100
         })

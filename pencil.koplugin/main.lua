@@ -158,6 +158,11 @@ function Pencil:init()
         { name = "Gray", color = Blitbuffer.Color8(gray_value) },
     }
 
+    -- Keep the hardware preview's gray in sync with the software render's
+    -- (gray_value derives from the highlight_lighten_factor setting).
+    PEN_ANDROID_COLORS.Gray = 0xFF000000
+        + gray_value * 0x10000 + gray_value * 0x100 + gray_value
+
     -- Available pen widths, selectable from the menu.
     self.available_widths = {
         { name = "w3", width = 3 },
@@ -337,7 +342,14 @@ function Pencil:endRawStroke()
     if self.current_stroke and #self.current_stroke.points >= 1 then
         table.insert(self.strokes, self.current_stroke)
         self:indexStroke(#self.strokes, self.current_stroke.page)
-        table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
+        -- keep the stroke reference: positional indices go stale when the
+        -- eraser table.remove()s lower-indexed strokes, and undoing via a
+        -- stale index would remove the wrong stroke
+        table.insert(self.undo_stack, {
+            type = "add",
+            stroke_idx = #self.strokes,
+            stroke = self.current_stroke,
+        })
         self:assignStrokeToGroup(#self.strokes)
         self:scheduleDeferredWork()
         if self.input_debug_mode then
@@ -613,25 +625,40 @@ end
 -- Erase along a bridge-delivered eraser path: one undo entry per path.
 -- Points and threshold are in the stroke storage space of the document type
 -- (page space for paging, screen space for rolling).
+-- Collects all hits first and removes once, so the page index stays valid
+-- during the scan and the expensive rebuild (page index + annotation groups
+-- + orphan-image scan) runs a single time per path instead of per point.
 function Pencil:applyEraserPath(page, pts, space, zoom)
     local threshold = self.tool_settings[TOOL_ERASER].width
     if space == "page" and zoom then
         threshold = threshold / zoom
     end
-    local all_deleted = {}
-    for _i, pt in ipairs(pts) do
-        local deleted = self:eraseAtPoint(pt.x, pt.y, page, threshold, space)
-        if deleted then
-            for _j, stroke in ipairs(deleted) do
-                table.insert(all_deleted, stroke)
+    local page_indices = self.page_strokes and self.page_strokes[page] or nil
+    if not page_indices then return end
+    local hit_list = {}
+    for _i, i in ipairs(page_indices) do
+        local stroke = self.strokes[i]
+        if stroke and stroke.coord_space == space then
+            for _j, pt in ipairs(pts) do
+                if self:isPointNearStroke(pt.x, pt.y, stroke, threshold) then
+                    table.insert(hit_list, i)
+                    break
+                end
             end
         end
     end
-    if #all_deleted > 0 then
-        table.insert(self.undo_stack, { type = "delete", strokes = all_deleted })
-        self:scheduleDeferredWork()
-        self._erase_dirty = true
+    if #hit_list == 0 then return end
+    local all_deleted = {}
+    table.sort(hit_list, function(a, b) return a > b end)
+    for _i, idx in ipairs(hit_list) do
+        table.insert(all_deleted, self.strokes[idx])
+        table.remove(self.strokes, idx)
     end
+    self:rebuildPageIndex()
+    self:rebuildAnnotationGroups()
+    table.insert(self.undo_stack, { type = "delete", strokes = all_deleted })
+    self:scheduleDeferredWork()
+    self._erase_dirty = true
 end
 
 --[[ lifecycle ]]--
@@ -1107,14 +1134,26 @@ function Pencil:undoLastStroke()
 
     local last_action = table.remove(self.undo_stack)
     if last_action.type == "add" then
-        -- Remove the stroke that was added
+        -- Remove the stroke that was added. Resolve by reference when we
+        -- have one (indices shift when the eraser removes earlier strokes);
+        -- a reference that's no longer present means the stroke was already
+        -- erased - undo nothing rather than remove the wrong stroke.
         local stroke_idx = last_action.stroke_idx
+        if last_action.stroke then
+            stroke_idx = nil
+            for i, stroke in ipairs(self.strokes) do
+                if stroke == last_action.stroke then
+                    stroke_idx = i
+                    break
+                end
+            end
+        end
         if stroke_idx and self.strokes[stroke_idx] then
             table.remove(self.strokes, stroke_idx)
             self:rebuildPageIndex()
             self:rebuildAnnotationGroups()
             self:saveStrokes()
-            UIManager:setDirty(self.view, "ui")
+            UIManager:setDirty(self.view.dialog, "ui")
         end
     elseif last_action.type == "delete" then
         -- Restore deleted strokes
@@ -1124,7 +1163,7 @@ function Pencil:undoLastStroke()
         self:rebuildPageIndex()
         self:rebuildAnnotationGroups()
         self:saveStrokes()
-        UIManager:setDirty(self.view, "ui")
+        UIManager:setDirty(self.view.dialog, "ui")
     end
 end
 
@@ -1170,11 +1209,15 @@ end
 -- Schedule a debounced save + bookmark flush after writing pauses.
 function Pencil:scheduleDeferredWork()
     self:cancelPendingSave()
-    self.pending_save = UIManager:scheduleIn(self.save_delay_ms / 1000, function()
+    -- UIManager:scheduleIn returns nothing: keep the closure ourselves so
+    -- cancelPendingSave/unschedule can actually match it (matching by
+    -- function identity is how unschedule works).
+    self.pending_save = function()
         self.pending_save = nil
         self:flushDirtyGroups()
         self:saveStrokes()
-    end)
+    end
+    UIManager:scheduleIn(self.save_delay_ms / 1000, self.pending_save)
 end
 
 function Pencil:cancelPendingSave()
@@ -1956,6 +1999,10 @@ end
 -- on this page). Shared by paintTo and findGroupBadgeAtPoint to keep
 -- drawing and hit-testing in lockstep.
 function Pencil:getStaleGroupsForCurrentView()
+    -- Rolling docs only: paging strokes are rotation-proof by transform, so
+    -- no badges - without this guard a legacy Kobo PDF sidecar carrying old
+    -- image_rotation groups would create invisible badge tap zones.
+    if self.ui.paging then return nil end
     local current_rot = Screen:getRotationMode()
     local page = self:getCurrentPage()
     local stale = nil
@@ -2047,7 +2094,7 @@ function Pencil:purgeAllImages()
         group.image_rotation = nil
     end
     self:saveStrokes()
-    UIManager:setDirty(self.view, "ui")
+    UIManager:setDirty(self.view.dialog, "ui")
 end
 
 -- Re-capture missing images for groups on the currently visible page.
@@ -2175,7 +2222,7 @@ function Pencil:clearPageStrokes()
         text = T(_("Cleared %1 annotation(s) from page."), #deleted_strokes),
         timeout = 1,
     })
-    UIManager:setDirty(self.view, "ui")
+    UIManager:setDirty(self.view.dialog, "ui")
 end
 
 -- Clear all strokes
@@ -2193,7 +2240,7 @@ function Pencil:clearAllStrokes()
     -- Belt-and-suspenders: any leftover files get reaped.
     self:purgeOrphanImages()
 
-    UIManager:setDirty(self.view, "ui")
+    UIManager:setDirty(self.view.dialog, "ui")
 end
 
 -- Render a line segment using rectangles (since BlitBuffer has no native line drawing)
@@ -2704,14 +2751,6 @@ function Pencil:onCloseDocument()
     self:cancelPendingSave()
     self.dirty_groups = nil
 
-    -- Save any in-progress stroke
-    if self.current_stroke and #self.current_stroke.points >= 2 then
-        logger.info("Pencil: saving in-progress stroke before close")
-        table.insert(self.strokes, self.current_stroke)
-        self:indexStroke(#self.strokes, self.current_stroke.page)
-        self.current_stroke = nil
-    end
-
     self:teardownPenInput()
 
     -- Run any pending deferred image captures synchronously before close so
@@ -2727,7 +2766,6 @@ function Pencil:onCloseDocument()
     self:saveStrokes()
 
     -- Clear state
-    self.eraser_deleted = nil
     self.undo_stack = {}
 
     if _active_pencil == self then _active_pencil = nil end
@@ -2790,25 +2828,13 @@ end
 
 -- Handle page changes (paging mode)
 function Pencil:onPageUpdate(pageno)
-    -- Flush strokes through the old snapshot, then re-anchor to the new page
+    -- Flush strokes through the old snapshot, then re-anchor to the new
+    -- page. (current_stroke is transient inside ingestBatch now, so there
+    -- is never an in-progress stroke to rescue here.)
     self:reanchorPen()
-    -- Clear any in-progress stroke when page changes
-    if self.current_stroke and #self.current_stroke.points >= 2 then
-        -- Save the stroke before clearing. The inline saveStrokes below covers
-        -- everything in self.strokes, so drop any queued debounced save first.
-        self:cancelPendingSave()
-        table.insert(self.strokes, self.current_stroke)
-        self:indexStroke(#self.strokes, self.current_stroke.page)
-        table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
-        self:flushDirtyGroups()
-        self:saveStrokes()
-    else
-        -- No in-progress stroke, but a debounced save may still be queued from
-        -- earlier strokes on this page. Persist it before navigating away.
-        self:flushDeferredWork()
-    end
-    self.current_stroke = nil
-    self.eraser_deleted = nil
+    -- A debounced save may still be queued from strokes on this page.
+    -- Persist it before navigating away.
+    self:flushDeferredWork()
     -- Re-schedule capture for any group on the newly visible page that's
     -- still missing an image (e.g. user turned past the original page before
     -- the debounce fired).
@@ -2819,19 +2845,7 @@ end
 function Pencil:onUpdatePos()
     -- Flush strokes through the old snapshot, then re-anchor
     self:reanchorPen()
-    -- Clear any in-progress stroke when position changes
-    if self.current_stroke and #self.current_stroke.points >= 2 then
-        self:cancelPendingSave()
-        table.insert(self.strokes, self.current_stroke)
-        self:indexStroke(#self.strokes, self.current_stroke.page)
-        table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
-        self:flushDirtyGroups()
-        self:saveStrokes()
-    else
-        self:flushDeferredWork()
-    end
-    self.current_stroke = nil
-    self.eraser_deleted = nil
+    self:flushDeferredWork()
     self:backfillMissingImages()
 end
 
