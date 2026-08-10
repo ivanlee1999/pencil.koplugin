@@ -6,29 +6,18 @@ Enables freehand drawing and annotation with stylus on supported devices.
 --]]--
 
 local Blitbuffer = require("ffi/blitbuffer")
-local CenterContainer = require("ui/widget/container/centercontainer")
 local DataStorage = require("datastorage")
 local Device = require("device")
 local Dispatcher = require("dispatcher")
-local FrameContainer = require("ui/widget/container/framecontainer")
-local Geom = require("ui/geometry")
-local GestureRange = require("ui/gesturerange")
-local HorizontalGroup = require("ui/widget/horizontalgroup")
-local HorizontalSpan = require("ui/widget/horizontalspan")
-local VerticalGroup = require("ui/widget/verticalgroup")
-local VerticalSpan = require("ui/widget/verticalspan")
 local PencilGeometry = require("lib/geometry")
 local Screen = Device.screen
-local Size = require("ui/size")
 local InfoMessage = require("ui/widget/infomessage")
 local InputContainer = require("ui/widget/container/inputcontainer")
 local UIManager = require("ui/uimanager")
-local WidgetContainer = require("ui/widget/container/widgetcontainer")
 local lfs = require("libs/libkoreader-lfs")
 local logger = require("logger")
 local _ = require("gettext")
 local T = require("ffi/util").template
-local time = require("ui/time")
 
 -- Check if device supports touch input
 if not Device:isTouchDevice() then
@@ -39,10 +28,6 @@ end
 local TOOL_PEN = "pen"
 local TOOL_HIGHLIGHTER = "highlighter"
 local TOOL_ERASER = "eraser"
-
--- Color picker trigger settings
-local COLOR_PICKER_DELAY_MS = 500  -- How long pen must be held still (milliseconds)
-local COLOR_PICKER_TOLERANCE_PIXELS = 15  -- How many pixels pen can move while "still"
 
 -- Annotation grouping constants
 local GROUP_TIME_THRESHOLD_S = 10   -- seconds between strokes to be grouped
@@ -72,28 +57,6 @@ local Pencil = InputContainer:extend{
     current_tool = TOOL_PEN,
     touch_zones_registered = false,
     undo_stack = {},     -- For undo functionality
-    eraser_tool_active = false,  -- Track if physical eraser end is in use (via BTN_TOOL_RUBBER)
-    eraser_button_active = false,  -- Hardware eraser button held
-    eraser_button_deleted = {},    -- Track deletions for undo
-    -- Text-highlight state: true while a side-button + pen-drag is building a
-    -- KOReader text-highlight selection via ReaderHighlight. Sticky through
-    -- pen lift so releasing the side button mid-drag doesn't abort.
-    highlighting = false,
-
-    -- Stylus callback for lowest latency (via Input:registerStylusCallback)
-    stylus_callback_registered = false,
-    pen_down = false,
-    erasing = false,  -- Track if currently in erase mode (for finger modifier)
-    pen_x = 0,
-    pen_y = 0,
-
-    last_refresh_time = 0,
-    refresh_interval_ms = 16,  -- Refresh at most every 16ms during drawing (~60fps)
-    dirty_region = nil,  -- Accumulated dirty region for batch refresh
-
-    -- Delayed refresh - only refresh after user stops writing
-    pending_refresh = nil,
-    refresh_delay_ms = 600, -- Wait 600ms after last stroke before final refresh
 
     -- Debounced save - coalesces full O(N) serialization across consecutive strokes.
     -- Force-flushed on page change, close, and the deferred-work scheduler.
@@ -119,28 +82,11 @@ local Pencil = InputContainer:extend{
         },
     },
 
-    -- Side button state
-    side_button_down = false,
-    side_button_used_for_highlight = false,  -- Track if button was used during a stroke
-
-    -- Color picker state (triggered by holding pen within 5 pixels for 5 seconds)
-    color_picker_start_x = nil,  -- Initial X position when pen touched down
-    color_picker_start_y = nil,  -- Initial Y position when pen touched down
-    color_picker_start_time = nil,  -- Timestamp when pen touched down (nil if moved too far)
-    color_picker_check_pending = nil,  -- Scheduled periodic check
-    color_picker_showing = false,  -- Whether color picker is currently displayed
-
     -- Available colors for the pen (initialized in init() with actual Blitbuffer colors)
     available_colors = {},
 }
 
 function Pencil:init()
-    -- CRITICAL: Add plugin to ReaderUI widget tree so it receives ALL key events
-    -- This ensures we catch Eraser button press/release events
-    -- Technique borrowed from eraser.koplugin by SimonLiu <simonliu423@gmail.com>
-    table.insert(self.ui, self)                -- Add to widget children for event propagation
-    table.insert(self.ui.active_widgets, self) -- Always receive events even when hidden
-
     self.ui.menu:registerToMainMenu(self)
     self.strokes = {}
     self.page_strokes = {}  -- Index: page -> array of stroke indices
@@ -169,8 +115,7 @@ function Pencil:init()
         { name = "Gray", color = Blitbuffer.Color8(gray_value) },
     }
 
-    -- Available pen widths for the optional experimental width picker.
-    -- Gated by self.experimental_pen_width; see loadSettings().
+    -- Available pen widths, selectable from the menu.
     self.available_widths = {
         { name = "w3", width = 3 },
         { name = "w5", width = 5 },
@@ -310,312 +255,15 @@ function Pencil:onPencilUndo()
     return true
 end
 
--- Setup stylus callback for lowest latency pen capture
--- Uses the new Input:registerStylusCallback() API that intercepts stylus events
--- before they reach the gesture detector
-function Pencil:setupStylusCallback()
-    if self.stylus_callback_registered then return end
 
-    local Input = Device.input
-    if not Input or not Input.registerStylusCallback then
-        logger.warn("Pencil: stylus callback API not available")
-        return
-    end
-
-    local plugin = self
-
-    -- Register the stylus callback
-    -- Callback receives: input (Input object), slot (table with slot, id, x, y, tool, timev)
-    -- Return true to "dominate" (remove from gesture detection)
-    Input:registerStylusCallback(function(input, slot)
-        return plugin:handleStylusSlot(input, slot)
-    end)
-
-    self.stylus_callback_registered = true
-    logger.info("Pencil: stylus callback registered")
-end
-
--- Transform stylus coordinates based on screen rotation
--- Raw stylus coordinates are in hardware space; framebuffer expects logical (rotated) space
-function Pencil:transformCoordinates(x, y)
-    local rotation = Screen:getRotationMode()
-    return PencilGeometry.transformForRotation(x, y, rotation, Screen:getWidth(), Screen:getHeight())
-end
-
-
--- Handle a stylus slot from the callback
--- slot = {slot=N, id=N, x=N, y=N, tool=N, timev=timestamp}
--- id >= 0 means contact active, id == -1 means contact lifted
-function Pencil:handleStylusSlot(input, slot)
-    -- Tool types from Linux input subsystem
-    local TOOL_TYPE_PEN = 1
-    local TOOL_TYPE_ERASER = 2
-    local TOOL_TYPE_HIGHLIGHTER = 3
-
-    -- Debug logging at the very start to see slot.tool
-    if self.input_debug_mode then
-        self:writeDebugLog(string.format("STYLUS SLOT: id=%d x=%d y=%d tool=%d eraser_active=%s",
-            slot.id or -1, slot.x or 0, slot.y or 0, slot.tool or -1,
-            tostring(self.eraser_button_active)))
-    end
-
-    -- Don't capture pen input when a menu or overlay is on top of the reader
-    if self:isOverlayActive() then return false end
-
-    -- Detect eraser end via slot.tool BEFORE key events arrive
-    -- This handles the timing issue where stylus callback fires before key events
-    if ((self.swap_eraser_and_highlighter and slot.tool == TOOL_TYPE_HIGHLIGHTER) or (not self.swap_eraser_and_highlighter and slot.tool == TOOL_TYPE_ERASER)) and not self.eraser_button_active then
-        logger.info("Pencil: Eraser end detected via slot.tool, activating eraser mode")
-        self.eraser_button_active = true
-        self.eraser_button_deleted = {}
-    elseif ((self.swap_eraser_and_highlighter and not (slot.tool == TOOL_TYPE_HIGHLIGHTER)) or (not self.swap_eraser_and_highlighter and not (slot.tool == TOOL_TYPE_ERASER))) and self.eraser_button_active then
-        -- Switched from eraser end to pen tip
-        logger.info("Pencil: Pen tip detected via slot.tool, deactivating eraser mode")
-        if self.eraser_button_deleted and #self.eraser_button_deleted > 0 then
-            table.insert(self.undo_stack, { type = "delete", strokes = self.eraser_button_deleted })
-            self:saveStrokes()
-        end
-        self.eraser_button_active = false
-        self.eraser_button_deleted = nil
-        UIManager:setDirty(self.view, "ui")
-    end
-
-    -- Eraser mode (from eraser end or hardware button) - works even if pencil disabled
-    if self.eraser_button_active then
-        if slot.id and slot.id >= 0 then
-            local raw_x = slot.x or self.pen_x
-            local raw_y = slot.y or self.pen_y
-            local x, y = self:transformCoordinates(raw_x, raw_y)
-            local page = self:getCurrentPage()
-            local deleted = self:eraseAtPoint(x, y, page)
-            if deleted then
-                for _, stroke in ipairs(deleted) do
-                    table.insert(self.eraser_button_deleted, stroke)
-                end
-                self.view:paintTo(Screen.bb, 0, 0)
-                self:paintTo(Screen.bb, 0, 0)
-                Screen:refreshFast(0, 0, Screen:getWidth(), Screen:getHeight())
-            end
-            -- Also remove any native KOReader text highlight at this position.
-            -- removeItemByIndex emits AnnotationsModified and triggers its own
-            -- repaint, so we don't need to mirror the refreshFast call above.
-            self:eraseHighlightAtScreenPos(x, y)
-            self.pen_x = x
-            self.pen_y = y
-        end
-        return true
-    end
-
-    -- Native text-highlight path: runs before any draw/stroke logic.
-    -- When input.lua has promoted slot.tool to HIGHLIGHTER (side button held),
-    -- route pen events through KOReader's ReaderHighlight instead of creating
-    -- a freehand stroke. Sticky: once we enter, we stay until pen lift even
-    -- if the side button is released mid-drag.
-    if self.experimental_text_highlight
-            and (slot.tool == TOOL_TYPE_HIGHLIGHTER or self.highlighting) then
-        local current_slot_id = slot.id or -1
-        if current_slot_id >= 0 and not self.highlighting then
-            self:startTextHighlight(slot.x or 0, slot.y or 0)
-        elseif current_slot_id >= 0 and self.highlighting then
-            self:extendTextHighlight(slot.x or 0, slot.y or 0)
-        elseif current_slot_id < 0 and self.highlighting then
-            self:finishTextHighlight()
-        end
-        return true
-    end
-
-    if not self:isEnabled() or self:isOverlayActive() then return false end
-
-    -- Log in debug mode
-    if self.input_debug_mode then
-        self:writeDebugLog(string.format("STYLUS: slot=%d id=%d x=%d y=%d tool=%d pen_down=%s tool=%s",
-            slot.slot or -1, slot.id or -1, slot.x or 0, slot.y or 0, slot.tool or -1,
-            tostring(self.pen_down), self.current_tool))
-    end
-
-    -- Determine effective tool:
-    -- 1. Physical eraser end via slot.tool (TOOL_TYPE_ERASER = 2) takes priority
-    -- 2. Physical eraser end via BTN_TOOL_RUBBER key event (eraser_tool_active) as backup
-    -- 3. Otherwise use selected tool (user can toggle via gesture)
-    local TOOL_TYPE_ERASER = 2
-    local effective_tool
-    if (self.swap_eraser_and_highlighter and slot.tool == TOOL_TYPE_HIGHLIGHTER) or (not self.swap_eraser_and_highlighter and slot.tool == TOOL_TYPE_ERASER) or self.eraser_tool_active then
-        effective_tool = TOOL_ERASER
-        if self.input_debug_mode and slot.tool == TOOL_TYPE_ERASER then
-            self:writeDebugLog(string.format("ERASER END detected via slot.tool=%d", slot.tool))
-        end
-    else
-        effective_tool = self.current_tool
-    end
-
-    -- Handle eraser mode
-    if effective_tool == TOOL_ERASER then
-        if self.input_debug_mode and not self.erasing then
-            self:writeDebugLog(string.format("ERASER MODE: pen_down=%s slot.id=%d",
-                tostring(self.pen_down), slot.id or -1))
-        end
-        if slot.id and slot.id >= 0 then
-            -- Eraser is touching - erase at this position
-            local first_touch = false
-            if not self.pen_down then
-                self.pen_down = true
-                self.erasing = true
-                self.eraser_deleted = {}
-                first_touch = true
-                if self.input_debug_mode then
-                    self:writeDebugLog("=== ERASER DOWN ===")
-                end
-            end
-
-            local raw_x = slot.x or self.pen_x
-            local raw_y = slot.y or self.pen_y
-            local x, y = self:transformCoordinates(raw_x, raw_y)
-            -- Erase on first touch OR when position changes
-            if first_touch or x ~= self.pen_x or y ~= self.pen_y then
-                local page = self:getCurrentPage()
-                if self.input_debug_mode then
-                    self:writeDebugLog(string.format("ERASE ATTEMPT at (%d, %d) page=%s erasing=%s",
-                        x, y, tostring(page), tostring(self.erasing)))
-                end
-                local deleted = self:eraseAtPoint(x, y, page)
-                if deleted then
-                    for _, stroke in ipairs(deleted) do
-                        table.insert(self.eraser_deleted, stroke)
-                    end
-                    -- Immediately repaint view and our strokes overlay, then refresh
-                    self.view:paintTo(Screen.bb, 0, 0)
-                    self:paintTo(Screen.bb, 0, 0)
-                    Screen:refreshUI(0, 0, Screen:getWidth(), Screen:getHeight())
-                    if self.input_debug_mode then
-                        self:writeDebugLog(string.format("ERASED %d strokes at (%d, %d)", #deleted, x, y))
-                    end
-                end
-                self.pen_x = x
-                self.pen_y = y
-            end
-        else
-            -- Eraser lifted
-            if self.pen_down and self.erasing then
-                self.pen_down = false
-                self.erasing = false
-                if self.eraser_deleted and #self.eraser_deleted > 0 then
-                    table.insert(self.undo_stack, { type = "delete", strokes = self.eraser_deleted })
-                    self:saveStrokes()
-                end
-                self.eraser_deleted = nil
-                UIManager:setDirty(self.view, "ui")
-                if self.input_debug_mode then
-                    self:writeDebugLog("=== ERASER UP ===")
-                end
-            end
-        end
-        return true  -- Dominate: remove from gesture detection
-    end
-
-    -- Handle pen/highlighter mode
-    if slot.id and slot.id >= 0 then
-        -- Pen down or moving
-        if not self.pen_down then
-            -- Check if color picker is showing - route pen tap to it
-            if self.color_picker_showing and self.color_picker_widget then
-                local raw_x = slot.x or 0
-                local raw_y = slot.y or 0
-                local x, y = self:transformCoordinates(raw_x, raw_y)
-                if self.color_picker_widget:handlePenTap(x, y) then
-                    -- Color picker handled the tap, don't start a stroke
-                    return true
-                end
-            end
-
-            -- Start new stroke
-            self.pen_down = true
-            self.erasing = false
-            self:cancelPendingRefresh()
-            self:cancelColorPickerTimer()
-            self:startRawStroke()
-            -- Record initial position and timestamp for color picker trigger
-            local raw_x = slot.x or 0
-            local raw_y = slot.y or 0
-            local x, y = self:transformCoordinates(raw_x, raw_y)
-            self.pen_x = x
-            self.pen_y = y
-            -- Only track picker state and schedule the 10Hz poll when the
-            -- hold-pen-still gesture would actually produce something to
-            -- show. Skipping these when both experimental pickers are off
-            -- avoids an UIManager:scheduleIn closure allocation on every
-            -- pen-down — real GC pressure on the A53 during multi-second
-            -- strokes.
-            if self.experimental_color_picker or self.experimental_pen_width then
-                self.color_picker_start_x = x
-                self.color_picker_start_y = y
-                self.color_picker_start_time = time.now()
-                -- Schedule periodic check for color picker trigger
-                self:scheduleColorPickerCheck()
-            end
-            if self.input_debug_mode then
-                self:writeDebugLog("=== PEN DOWN ===")
-            end
-        else
-            -- Pen is moving
-            local raw_x = slot.x or self.pen_x
-            local raw_y = slot.y or self.pen_y
-            local x, y = self:transformCoordinates(raw_x, raw_y)
-            if x ~= self.pen_x or y ~= self.pen_y then
-                -- Check if pen moved more than tolerance from start position
-                if self.color_picker_start_x and self.color_picker_start_y then
-                    local dx = math.abs(x - self.color_picker_start_x)
-                    local dy = math.abs(y - self.color_picker_start_y)
-                    if dx > COLOR_PICKER_TOLERANCE_PIXELS or dy > COLOR_PICKER_TOLERANCE_PIXELS then
-                        -- Pen moved too far - reset tracking (no color picker)
-                        self:resetColorPickerTracking()
-                    end
-                end
-                self:addRawPoint(x, y)
-                self.pen_x = x
-                self.pen_y = y
-            end
-        end
-    else
-        -- Pen lifted (id == -1)
-        if self.pen_down and not self.erasing then
-            self.pen_down = false
-            self:cancelColorPickerTimer()
-            self:endRawStroke()
-            if self.input_debug_mode then
-                self:writeDebugLog("=== PEN UP ===")
-            end
-        end
-    end
-
-    return true  -- Dominate: remove from gesture detection
-end
-
--- Teardown stylus callback
-function Pencil:teardownStylusCallback()
-    if not self.stylus_callback_registered then return end
-
-    local Input = Device.input
-    if Input and Input.unregisterStylusCallback then
-        Input:unregisterStylusCallback()
-    end
-
-    self.stylus_callback_registered = false
-    self.pen_down = false
-    logger.info("Pencil: stylus callback unregistered")
-end
-
--- Start a new stroke from raw input
-function Pencil:startRawStroke()
-    local page = self:getCurrentPage()
-    local tool = self.side_button_down and TOOL_HIGHLIGHTER or self.current_tool
+-- Build the header for a new stroke. Points are filled in by the caller
+-- (ingestBatch) from a complete pen-up batch delivered by the pen bridge.
+function Pencil:startRawStroke(page)
+    local tool = self.current_tool
     local tool_settings = self.tool_settings[tool] or self.tool_settings[TOOL_PEN]
 
-    if self.side_button_down then
-        self.side_button_used_for_highlight = true
-    end
-
     self.current_stroke = {
-        page = page,
+        page = page or self:getCurrentPage(),
         tool = tool,
         points = {},
         width = tool_settings.width,
@@ -624,87 +272,9 @@ function Pencil:startRawStroke()
         alpha = tool_settings.alpha,
         datetime = os.time(),
     }
-    self.last_refresh_time = time.now()
-    self.dirty_region = nil  -- Clear any pending dirty region
     logger.dbg("Pencil: raw stroke started")
 end
 
--- Add a point from raw input and draw it
-function Pencil:addRawPoint(x, y)
-    if not self.current_stroke then return end
-
-    local point = { x = x, y = y }
-    table.insert(self.current_stroke.points, point)
-
-    local n = #self.current_stroke.points
-
-    local width = self.current_stroke.width
-    local color = self.current_stroke.color
-    local half_w = math.floor(width / 2) + 2  -- padding for antialiasing
-
-    -- Reinvert color in night mode (if it's not black or gray)
-    if Screen.night_mode and self.current_stroke.color_name ~= "Black" and self.current_stroke.color_name ~= "Gray" then
-        color = color:invert()
-    end
-
-    -- Draw to framebuffer and track dirty region
-    local dirty_x, dirty_y, dirty_w, dirty_h
-    if n == 1 then
-        -- Draw first point same size as line segments for consistency
-        local half_w_draw = math.floor(width / 2)
-        Screen.bb:paintRectRGB32(x - half_w_draw, y - half_w_draw, width, width, color)
-        -- Use slightly larger dirty region for refresh padding
-        dirty_x = x - half_w
-        dirty_y = y - half_w
-        dirty_w = width + 4
-        dirty_h = width + 4
-    elseif n >= 2 then
-        local p1 = self.current_stroke.points[n - 1]
-        local p2 = self.current_stroke.points[n]
-        if self.current_stroke.tool == TOOL_HIGHLIGHTER then
-            self:drawHighlighterSegment(Screen.bb, p1.x, p1.y, p2.x, p2.y, width, color)
-        else
-            self:drawLineSegment(Screen.bb, p1.x, p1.y, p2.x, p2.y, width, color)
-        end
-        -- Calculate bounding box of the segment
-        dirty_x = math.min(p1.x, p2.x) - half_w
-        dirty_y = math.min(p1.y, p2.y) - half_w
-        dirty_w = math.abs(p2.x - p1.x) + width + 4
-        dirty_h = math.abs(p2.y - p1.y) + width + 4
-    end
-
-    -- Accumulate dirty region for batch refresh
-    if dirty_x then
-        if self.dirty_region then
-            -- Expand existing dirty region
-            local r = self.dirty_region
-            local new_x = math.min(r.x, dirty_x)
-            local new_y = math.min(r.y, dirty_y)
-            local new_x2 = math.max(r.x + r.w, dirty_x + dirty_w)
-            local new_y2 = math.max(r.y + r.h, dirty_y + dirty_h)
-            self.dirty_region = { x = new_x, y = new_y, w = new_x2 - new_x, h = new_y2 - new_y }
-        else
-            self.dirty_region = { x = dirty_x, y = dirty_y, w = dirty_w, h = dirty_h }
-        end
-    end
-
-    -- Periodic refresh of dirty region only
-    local now = time.now()
-    if time.to_ms(now - self.last_refresh_time) >= self.refresh_interval_ms then
-        self.last_refresh_time = now
-        if self.dirty_region then
-            local r = self.dirty_region
-            -- Clamp to screen bounds
-            local rx = math.max(0, math.floor(r.x))
-            local ry = math.max(0, math.floor(r.y))
-            local rw = math.min(Screen:getWidth() - rx, math.ceil(r.w))
-            local rh = math.min(Screen:getHeight() - ry, math.ceil(r.h))
-            -- Use UI refresh mode for proper color rendering on color e-ink
-            Screen:refreshUI(rx, ry, rw, rh)
-            self.dirty_region = nil
-        end
-    end
-end
 
 -- End stroke from raw input
 function Pencil:endRawStroke()
@@ -730,208 +300,6 @@ function Pencil:endRawStroke()
         end
     end
     self.current_stroke = nil
-    -- Schedule delayed refresh for clean display after writing stops
-    self:scheduleDelayedRefresh()
-end
-
--- Paint the in-progress text selection as "invert" rectangles while a
--- highlight drag is active. Mirrors what KOReader does during a normal
--- finger long-press+drag: the reader's paintTo iterates
--- self.view.highlight.temp[page] and inversion-paints each sbox. All we
--- have to do is populate that table with our current sboxes, then
--- setDirty so a repaint runs.
-function Pencil:_paintTempSelection()
-    if not (self.ui and self.ui.view and self.ui.view.highlight and self.ui.highlight) then
-        return
-    end
-    local rh = self.ui.highlight
-    local temp = self.ui.view.highlight.temp
-    -- Reset any previous frame's temp entries so stale sboxes from earlier
-    -- in the drag don't linger after the selection shrinks.
-    for k in pairs(temp) do temp[k] = nil end
-    if rh.selected_text and rh.selected_text.sboxes and #rh.selected_text.sboxes > 0 then
-        local page_key = rh.hold_pos and rh.hold_pos.page or 1
-        temp[page_key] = rh.selected_text.sboxes
-    end
-    UIManager:setDirty(self.ui.dialog or self.ui.view, "ui")
-end
-
--- Clear the in-progress selection preview. Called on pen lift before we
--- persist the selection as a saved highlight (which then paints itself
--- via drawSavedHighlight instead of via temp).
-function Pencil:_clearTempSelection()
-    if not (self.ui and self.ui.view and self.ui.view.highlight) then return end
-    local temp = self.ui.view.highlight.temp
-    for k in pairs(temp) do temp[k] = nil end
-    UIManager:setDirty(self.ui.dialog or self.ui.view, "ui")
-end
-
--- Start a native KOReader text-highlight selection at a raw stylus position.
--- Called from handleStylusSlot when slot.tool has been promoted to HIGHLIGHTER
--- by input.lua (i.e., the side button is held during a pen contact).
---
--- Manipulates self.ui.highlight (ReaderHighlight) directly because there is
--- no public "start programmatic selection" API — the standard entry points
--- (onHold / onHoldPan) do extra work (panel-zoom probing, gesture wiring)
--- that we don't need and that would interact badly with our stylus-sourced
--- events. The methods we do call (getWordFromPosition / getTextFromPositions
--- / saveHighlight) are the same ones KOReader itself invokes internally.
-function Pencil:startTextHighlight(raw_x, raw_y)
-    if not (self.ui and self.ui.highlight and self.ui.view and self.ui.document) then
-        return
-    end
-    local screen_x, screen_y = self:transformCoordinates(raw_x, raw_y)
-    local page_pos = self.ui.view:screenToPageTransform({ x = screen_x, y = screen_y })
-    if not page_pos then return end  -- Tap outside any page area
-
-    local rh = self.ui.highlight
-    rh.hold_pos = page_pos
-
-    local ok, word = pcall(self.ui.document.getWordFromPosition, self.ui.document, page_pos)
-    if ok and word and word.pos0 and word.pos1 then
-        rh.selected_text = {
-            text = word.word or "",
-            pos0 = word.pos0,
-            pos1 = word.pos1,
-            sboxes = word.sbox and { word.sbox } or {},
-            pboxes = word.pbox and { word.pbox } or {},
-        }
-    else
-        rh.selected_text = nil
-    end
-
-    self.highlighting = true
-    -- Prevent the drawing-path pen-down branch from also firing on subsequent
-    -- events for this contact.
-    self.pen_down = true
-
-    -- Show the first-word preview immediately.
-    self:_paintTempSelection()
-end
-
--- Extend the active text-highlight selection to a new raw stylus position.
--- Called on each stylus slot update while self.highlighting is true.
-function Pencil:extendTextHighlight(raw_x, raw_y)
-    if not (self.ui and self.ui.highlight and self.ui.view and self.ui.document) then
-        return
-    end
-    local rh = self.ui.highlight
-    if not rh.hold_pos then return end
-
-    local screen_x, screen_y = self:transformCoordinates(raw_x, raw_y)
-    local page_pos = self.ui.view:screenToPageTransform({ x = screen_x, y = screen_y })
-    if not page_pos then return end
-    rh.holdpan_pos = page_pos
-
-    -- getTextFromPositions handles EPUB (xpointer) and PDF (x/y/page) shapes
-    -- and returns a selection dict with pos0/pos1/text/sboxes/pboxes.
-    local ok, selected = pcall(self.ui.document.getTextFromPositions,
-                               self.ui.document, rh.hold_pos, rh.holdpan_pos)
-    if ok and selected and selected.pos0 and selected.pos1 then
-        rh.selected_text = selected
-        -- Repaint preview with the new sboxes.
-        self:_paintTempSelection()
-    end
-end
-
--- Persist the current selection as a KOReader highlight annotation and reset.
--- Called on slot.id transitioning to -1 (pen lift) while self.highlighting.
-function Pencil:finishTextHighlight()
-    local rh = self.ui and self.ui.highlight
-    local has_selection = rh and rh.selected_text
-        and rh.selected_text.pos0 and rh.selected_text.pos1
-
-    -- Clear the in-progress preview first; the saved highlight's own paint
-    -- path (drawSavedHighlight) will take over on the next frame.
-    self:_clearTempSelection()
-
-    if has_selection then
-        -- saveHighlight(false) builds the annotation item from self.selected_text
-        -- and calls self.ui.annotation:addItem(item) internally, handling the
-        -- PDF/EPUB item-shape difference. It emits AnnotationsModified itself,
-        -- so we do NOT emit a second one here — a userpatch may further wrap
-        -- this call to prompt for color, but that's not the plugin's concern.
-        local ok, err = pcall(rh.saveHighlight, rh, false)
-        if not ok then
-            logger.warn("Pencil: saveHighlight failed:", tostring(err))
-        end
-    end
-
-    if rh and rh.clear then
-        pcall(rh.clear, rh)
-    end
-
-    self.highlighting = false
-    self.pen_down = false
-end
-
--- Find the index in self.ui.annotation.annotations of a saved text highlight
--- whose rendered boxes cover screen position (screen_x, screen_y).
--- Returns nil if no highlight is at that position.
--- Used by the eraser path so flipping to the eraser end and swiping across a
--- highlight removes it, the same way it removes freehand strokes.
-function Pencil:findHighlightAtScreenPos(screen_x, screen_y)
-    if not (self.ui and self.ui.annotation and self.ui.annotation.annotations
-            and self.ui.view and self.ui.document) then
-        return nil
-    end
-
-    local is_paging = self.ui.paging ~= nil
-    local page_pos
-    if is_paging then
-        page_pos = self.ui.view:screenToPageTransform({ x = screen_x, y = screen_y })
-        if not page_pos then return nil end
-    end
-
-    for index, item in ipairs(self.ui.annotation.annotations) do
-        -- drawer is nil for page-bookmarks; only text highlights have it set.
-        if item.drawer and item.pos0 and item.pos1 then
-            local boxes
-            if is_paging then
-                if item.page == page_pos.page then
-                    local ok, got = pcall(self.ui.document.getPageBoxesFromPositions,
-                                          self.ui.document, page_pos.page, item.pos0, item.pos1)
-                    if ok then boxes = got end
-                end
-            else
-                -- Rolling mode (EPUB): work in screen coordinates directly.
-                local ok, got = pcall(self.ui.document.getScreenBoxesFromPositions,
-                                      self.ui.document, item.pos0, item.pos1, true)
-                if ok then boxes = got end
-            end
-            if boxes then
-                local px = is_paging and page_pos.x or screen_x
-                local py = is_paging and page_pos.y or screen_y
-                for _, box in ipairs(boxes) do
-                    if px >= box.x and px < box.x + box.w
-                            and py >= box.y and py < box.y + box.h then
-                        return index
-                    end
-                end
-            end
-        end
-    end
-    return nil
-end
-
--- Delete any KOReader text highlight at the given screen position.
--- Used by the eraser pass inside handleStylusSlot. removeItemByIndex emits
--- AnnotationsModified and does the logical cleanup, but on e-ink its
--- setDirty is not strong enough to clear the highlight's painted pixels
--- from the framebuffer — users saw the removed highlight linger until the
--- next page turn forced a full refresh. Force a UI-mode setDirty here so
--- the overlay actually disappears.
-function Pencil:eraseHighlightAtScreenPos(screen_x, screen_y)
-    local index = self:findHighlightAtScreenPos(screen_x, screen_y)
-    if not index then return false end
-    if not (self.ui and self.ui.bookmark and self.ui.bookmark.removeItemByIndex) then
-        return false
-    end
-    local ok = pcall(self.ui.bookmark.removeItemByIndex, self.ui.bookmark, index)
-    if ok then
-        UIManager:setDirty(self.ui.dialog or self.ui.view, "ui")
-    end
-    return ok
 end
 
 -- Get the path to the plugin's log file
@@ -979,10 +347,6 @@ function Pencil:initDebugLog()
     if not self.input_debug_mode then return end
     self:clearDebugLog()
     self:writeDebugLog("Debug logging enabled")
-    local Input = Device.input
-    if Input then
-        self:writeDebugLog("Input.pen_slot = " .. tostring(Input.pen_slot or "nil"))
-    end
 end
 
 -- Load plugin settings
@@ -994,11 +358,6 @@ function Pencil:loadSettings()
     self.input_debug_mode = settings.input_debug_mode or false
     -- Experimental features
     self.experimental_bookmark_sync = settings.experimental_bookmark_sync or false
-    -- Swap eraser and highlighter
-    self.swap_eraser_and_highlighter = settings.swap_eraser_and_highlighter or false
-    self.experimental_pen_width = settings.experimental_pen_width or false
-    self.experimental_color_picker = settings.experimental_color_picker or false
-    self.experimental_text_highlight = settings.experimental_text_highlight or false
     -- Load pen color by name and look up the actual color value
     local color_name = settings.pen_color_name
     if color_name then
@@ -1010,9 +369,8 @@ function Pencil:loadSettings()
             end
         end
     end
-    -- Load pen width if previously chosen via the experimental width picker.
-    -- Validated against available_widths so a malformed settings file can't
-    -- inject arbitrary widths.
+    -- Load pen width, validated against available_widths so a malformed
+    -- settings file can't inject arbitrary widths.
     local saved_width = settings.pen_width
     if saved_width then
         for _, w in ipairs(self.available_widths) do
@@ -1029,11 +387,7 @@ function Pencil:saveSettings()
     G_reader_settings:saveSetting("pencil_annotation_settings", {
         input_debug_mode = self.input_debug_mode,
         experimental_bookmark_sync = self.experimental_bookmark_sync,
-        experimental_pen_width = self.experimental_pen_width,
-        experimental_color_picker = self.experimental_color_picker,
-        experimental_text_highlight = self.experimental_text_highlight,
         pen_color_name = self.tool_settings[TOOL_PEN].color_name,
-        swap_eraser_and_highlighter = self.swap_eraser_and_highlighter,
         pen_width = self.tool_settings[TOOL_PEN].width,
     })
 end
@@ -1082,17 +436,6 @@ function Pencil:addToMainMenu(menu_items)
                 end,
                 callback = function()
                     self:onPencilToggleEnabled()
-                end,
-                separator = true,
-            },
-            {
-                text = _("Swap Eraser and Highlighter"),
-                checked_func = function()
-                    return self.swap_eraser_and_highlighter
-                end,
-                callback = function()
-                    self.swap_eraser_and_highlighter = not self.swap_eraser_and_highlighter
-                    self:saveSettings()
                 end,
                 separator = true,
             },
@@ -1202,72 +545,6 @@ function Pencil:addToMainMenu(menu_items)
                             end
                         end,
                     },
-                    {
-                        text = _("Color picker"),
-                        help_text = _("Allow the hold-pen-still gesture to open a picker for changing pen color (and, if the pen width picker is also enabled, stroke width). When disabled, the pen stays on its last-saved color."),
-                        checked_func = function()
-                            return self.experimental_color_picker
-                        end,
-                        callback = function()
-                            self.experimental_color_picker = not self.experimental_color_picker
-                            self:saveSettings()
-                            if self.experimental_color_picker then
-                                UIManager:show(InfoMessage:new{
-                                    text = _("Color picker enabled. Hold the pen still to open it."),
-                                    timeout = 3,
-                                })
-                            else
-                                UIManager:show(InfoMessage:new{
-                                    text = _("Color picker disabled. Pen will keep its current color."),
-                                    timeout = 2,
-                                })
-                            end
-                        end,
-                    },
-                    {
-                        text = _("Pen width picker"),
-                        help_text = _("Add pen width options (3, 5, 7, 9) to the color picker. The width buttons appear as black bars whose height previews the stroke thickness. Requires the color picker to also be enabled."),
-                        checked_func = function()
-                            return self.experimental_pen_width
-                        end,
-                        callback = function()
-                            self.experimental_pen_width = not self.experimental_pen_width
-                            self:saveSettings()
-                            if self.experimental_pen_width then
-                                UIManager:show(InfoMessage:new{
-                                    text = _("Pen width picker enabled. Hold the pen still to open the picker and choose a stroke width."),
-                                    timeout = 3,
-                                })
-                            else
-                                UIManager:show(InfoMessage:new{
-                                    text = _("Pen width picker disabled."),
-                                    timeout = 2,
-                                })
-                            end
-                        end,
-                    },
-                    {
-                        text = _("Text highlight (side button)"),
-                        help_text = _("When enabled, holding the stylus side button during a pen drag creates a native KOReader text highlight on the underlying words, like a long-press \xe2\x86\x92 Highlight. Off by default because this is a new integration and has edge cases. Requires a stylus that sends BTN_STYLUS2."),
-                        checked_func = function()
-                            return self.experimental_text_highlight
-                        end,
-                        callback = function()
-                            self.experimental_text_highlight = not self.experimental_text_highlight
-                            self:saveSettings()
-                            if self.experimental_text_highlight then
-                                UIManager:show(InfoMessage:new{
-                                    text = _("Text highlight enabled. Hold the side button while dragging the pen across words."),
-                                    timeout = 3,
-                                })
-                            else
-                                UIManager:show(InfoMessage:new{
-                                    text = _("Text highlight disabled."),
-                                    timeout = 2,
-                                })
-                            end
-                        end,
-                    },
                 },
                 separator = true,
             },
@@ -1331,12 +608,6 @@ function Pencil:showAnnotationStatus()
         pages_info = "\n  (none)"
     end
 
-    -- Stylus callback status
-    local Input = Device.input
-    local pen_slot = Input and Input.pen_slot or "N/A"
-    local stylus_callback_status = self.stylus_callback_registered and "registered" or "not registered"
-    local pen_down_status = self.pen_down and "YES" or "no"
-
     local status_text = T(_([[Pencil Annotation Status
 
 Selected tool: %1
@@ -1345,12 +616,6 @@ Strokes on this page: %3
 Current page: %4 (%5)
 Storage file: %6
 Enabled: %7
-
-Stylus callback: %9
-Pen slot: %10
-Pen down: %11
-
-Side button: tap to toggle pen/eraser, hold+drag to highlight.
 
 Enable "Input debug mode" to log raw events for diagnosis.
 
@@ -1362,10 +627,7 @@ Pages with strokes:%8]]),
         type(page),
         filepath,
         self:isEnabled() and _("Yes") or _("No"),
-        pages_info,
-        stylus_callback_status,
-        tostring(pen_slot),
-        pen_down_status
+        pages_info
     )
 
     UIManager:show(InfoMessage:new{
@@ -1373,163 +635,6 @@ Pages with strokes:%8]]),
     })
 end
 
--- Handle stylus button press (down event)
--- Side button behavior:
---   - Hold + drag = temporarily highlight, then return to original tool
---   - Quick press (no drawing while held) = toggle between pen and eraser
-function Pencil:onStylusButtonPress()
-    if not self:isEnabled() or self:isOverlayActive() then return false end
-
-    self.side_button_down = true
-    self.side_button_used_for_highlight = false
-
-    logger.dbg("Pencil: side button pressed")
-    return true
-end
-
--- Handle stylus button release (up event)
-function Pencil:onStylusButtonRelease()
-    if not self:isEnabled() or self:isOverlayActive() then return false end
-
-    local was_down = self.side_button_down
-    self.side_button_down = false
-
-    -- If the button was NOT used for highlighting (no drawing while held),
-    -- treat it as a quick press to toggle between pen and eraser
-    if was_down and not self.side_button_used_for_highlight then
-        logger.dbg("Pencil: side button quick press - toggling pen/eraser")
-        self:togglePenEraser()
-    else
-        -- Was used for highlighting - show brief feedback that we're back to normal
-        logger.dbg("Pencil: highlight complete, back to", self.current_tool)
-    end
-
-    self.side_button_used_for_highlight = false
-    return true
-end
-
--- Toggle between pen and eraser
-function Pencil:togglePenEraser()
-    local old_tool = self.current_tool
-    local new_tool
-    if self.current_tool == TOOL_ERASER then
-        new_tool = TOOL_PEN
-    else
-        new_tool = TOOL_ERASER
-    end
-
-    self.current_tool = new_tool
-    self:saveSettings()
-    logger.dbg("Pencil: toggled from", old_tool, "to", new_tool)
-
-    -- Show brief visual feedback
-    UIManager:show(InfoMessage:new{
-        text = T(_("Tool: %1"), new_tool),
-        timeout = 0.5,
-    })
-end
-
--- Handle stylus button and tool events
-function Pencil:onKeyPress(key)
-    local key_str = tostring(key)
-
-    -- Always log key events when debug mode is on (even if not enabled)
-    if self.input_debug_mode then
-        self:writeDebugLog(string.format("KEY PRESS: %s key.key=%s", key_str, tostring(key.key)))
-    end
-
-    -- Hardware Eraser button - works regardless of pencil enabled state
-    if (not self.swap_eraser_and_highlighter and key.key == "Eraser") then
-        logger.info("Pencil: Eraser button PRESSED")
-        self.eraser_button_active = true
-        self.eraser_button_deleted = {}
-        return true
-    end
-
-    -- BTN_TOOL_RUBBER - physical eraser end - works regardless of pencil enabled state
-    if (self.swap_eraser_and_highlighter and (key_str:match("Highlighter") or key_str:match("Stylus"))) or (not self.swap_eraser_and_highlighter and (key_str:match("BTN_TOOL_RUBBER") or key_str:match("ToolRubber"))) then
-        logger.info("Pencil: BTN_TOOL_RUBBER press - activating eraser mode")
-        self.eraser_button_active = true
-        self.eraser_button_deleted = {}
-        self.eraser_tool_active = true
-        return true
-    end
-
-    -- BTN_TOOL_PEN - pen tip - deactivate eraser mode
-    if key_str:match("BTN_TOOL_PEN") or key_str:match("ToolPen") then
-        logger.info("Pencil: BTN_TOOL_PEN press - deactivating eraser mode")
-        if self.eraser_button_active and self.eraser_button_deleted and #self.eraser_button_deleted > 0 then
-            -- Save any pending eraser deletions before switching to pen
-            table.insert(self.undo_stack, { type = "delete", strokes = self.eraser_button_deleted })
-            self:saveStrokes()
-        end
-        self.eraser_button_active = false
-        self.eraser_button_deleted = nil
-        self.eraser_tool_active = false
-        return true
-    end
-
-    if not self:isEnabled() or self:isOverlayActive() then return false end
-
-    -- BTN_STYLUS (331) - side button on stylus (mapped to "Eraser" on Kobo)
-    -- BTN_STYLUS2 (332) - second side button (mapped to "Highlighter" on Kobo)
-    if (self.swap_eraser_and_highlighter and key.key == "Eraser") or (not self.swap_eraser_and_highlighter and (key_str:match("Highlighter") or key_str:match("Stylus"))) then
-        logger.dbg("Pencil: Stylus button press detected:", key_str)
-        return self:onStylusButtonPress()
-    end
-    return false
-end
-
-function Pencil:onKeyRelease(key)
-    local key_str = tostring(key)
-
-    -- Always log key events when debug mode is on (even if not enabled)
-    if self.input_debug_mode then
-        self:writeDebugLog(string.format("KEY RELEASE: %s key.key=%s", key_str, tostring(key.key)))
-    end
-
-    -- Hardware Eraser button released
-    if key.key == "Eraser" and self.eraser_button_active then
-        logger.info("Pencil: Eraser button RELEASED")
-        self.eraser_button_active = false
-        if self.eraser_button_deleted and #self.eraser_button_deleted > 0 then
-            table.insert(self.undo_stack, { type = "delete", strokes = self.eraser_button_deleted })
-            self:saveStrokes()
-        end
-        self.eraser_button_deleted = nil
-        UIManager:setDirty(self.view, "ui")
-        return true
-    end
-
-    -- BTN_TOOL_RUBBER released (eraser end moved away) - works regardless of pencil enabled state
-    if key_str:match("BTN_TOOL_RUBBER") or key_str:match("ToolRubber") then
-        logger.info("Pencil: BTN_TOOL_RUBBER release - deactivating eraser mode")
-        if self.eraser_button_active and self.eraser_button_deleted and #self.eraser_button_deleted > 0 then
-            table.insert(self.undo_stack, { type = "delete", strokes = self.eraser_button_deleted })
-            self:saveStrokes()
-        end
-        self.eraser_button_active = false
-        self.eraser_button_deleted = nil
-        self.eraser_tool_active = false
-        UIManager:setDirty(self.view, "ui")
-        return true
-    end
-
-    -- BTN_TOOL_PEN released
-    if key_str:match("BTN_TOOL_PEN") or key_str:match("ToolPen") then
-        logger.dbg("Pencil: BTN_TOOL_PEN release detected")
-        return true
-    end
-
-    if not self:isEnabled() or self:isOverlayActive() then return false end
-
-    -- Side button released
-    if key_str:match("Highlighter") or key_str:match("Stylus") then
-        logger.dbg("Pencil: Stylus button release detected:", key_str)
-        return self:onStylusButtonRelease()
-    end
-    return false
-end
 
 -- Undo last stroke
 function Pencil:undoLastStroke()
@@ -1561,28 +666,12 @@ end
 function Pencil:setupPenInput()
     if self.touch_zones_registered then return end
 
-    logger.dbg("Pencil: setting up touch zones")
-
-    -- Setup stylus callback for lowest latency pen capture
-    self:setupStylusCallback()
-    -- Register touch zones through the UI so they're in the active gesture hierarchy
-    -- We need to override ALL gestures that might interfere with drawing
+    -- Single tap zone, kept only for rotation-badge taps (rolling docs).
+    -- The overrides give badge taps priority over page-turn taps; returning
+    -- false from the handler lets the overridden zones run normally.
     self.ui:registerTouchZones({
         {
-            -- Touch gesture fires IMMEDIATELY on first contact - critical for capturing stroke start
-            id = "pencil_draw_touch",
-            ges = "touch",
-            screen_zone = {
-                ratio_x = 0, ratio_y = 0,
-                ratio_w = 1, ratio_h = 1,
-            },
-            overrides = {},
-            handler = function(ges)
-                return self:onDrawTouch(ges)
-            end,
-        },
-        {
-            id = "pencil_draw_tap",
+            id = "pencil_badge_tap",
             ges = "tap",
             screen_zone = {
                 ratio_x = 0, ratio_y = 0,
@@ -1591,80 +680,12 @@ function Pencil:setupPenInput()
             overrides = {
                 "tap_forward",
                 "tap_backward",
-                "readerfooter_tap",
-                "readerconfigmenu_tap",
                 "readerhighlight_tap",
-                "readermenu_tap",
                 "paging_tap",
                 "rolling_tap",
             },
             handler = function(ges)
-                return self:onDrawTap(ges)
-            end,
-        },
-        {
-            id = "pencil_draw_hold",
-            ges = "hold",
-            screen_zone = {
-                ratio_x = 0, ratio_y = 0,
-                ratio_w = 1, ratio_h = 1,
-            },
-            overrides = {
-                "readerhighlight_hold",
-                "readerfooter_hold",
-            },
-            handler = function(ges)
-                return self:onDrawHold(ges)
-            end,
-        },
-        {
-            id = "pencil_draw_pan",
-            ges = "pan",
-            screen_zone = {
-                ratio_x = 0, ratio_y = 0,
-                ratio_w = 1, ratio_h = 1,
-            },
-            overrides = {
-                "paging_pan",
-                "rolling_pan",
-                "paging_swipe",
-                "rolling_swipe",
-                "readerhighlight_pan",
-            },
-            handler = function(ges)
-                return self:onDrawPan(ges)
-            end,
-        },
-        {
-            id = "pencil_draw_pan_release",
-            ges = "pan_release",
-            screen_zone = {
-                ratio_x = 0, ratio_y = 0,
-                ratio_w = 1, ratio_h = 1,
-            },
-            overrides = {
-                "paging_pan_release",
-                "rolling_pan_release",
-                "readerhighlight_pan_release",
-            },
-            handler = function(ges)
-                return self:onDrawPanRelease(ges)
-            end,
-        },
-        {
-            id = "pencil_draw_swipe",
-            ges = "swipe",
-            screen_zone = {
-                ratio_x = 0, ratio_y = 0,
-                ratio_w = 1, ratio_h = 1,
-            },
-            overrides = {
-                "paging_swipe",
-                "rolling_swipe",
-                "readerhighlight_swipe",
-            },
-            handler = function(ges)
-                return self:onDrawSwipe(ges)
+                return self:onBadgeTap(ges)
             end,
         },
     })
@@ -1674,71 +695,12 @@ end
 function Pencil:teardownPenInput()
     if not self.touch_zones_registered then return end
 
-    -- Teardown stylus callback
-    self:teardownStylusCallback()
-
     self.ui:unRegisterTouchZones({
-        { id = "pencil_draw_touch" },  -- Must unregister touch zone too
-        { id = "pencil_draw_tap" },
-        { id = "pencil_draw_hold" },
-        { id = "pencil_draw_pan" },
-        { id = "pencil_draw_pan_release" },
-        { id = "pencil_draw_swipe" },
+        { id = "pencil_badge_tap" },
     })
     self.touch_zones_registered = false
 end
 
--- Handle swipe gestures (block them when drawing mode is active)
-function Pencil:onDrawSwipe(ges)
-    if not self:isEnabled() or self:isOverlayActive() then return false end
-
-    -- If raw input detected pen, block swipe to prevent page turns
-    if self.pen_down then return true end
-
-    -- Fallback: check pen input via gesture system's slot data
-    local is_pen, _ = self:isPenInput(ges)
-    if not is_pen then return false end
-
-    -- Block the swipe - we don't want page turns while drawing
-    return true
-end
-
--- Handle tip long press (hold gesture)
-function Pencil:onDrawHold(ges)
-    if not self:isEnabled() or self:isOverlayActive() then return false end
-
-    -- If raw input detected pen, block hold to prevent reader highlight mode
-    if self.pen_down then return true end
-
-    -- Fallback: check pen input via gesture system's slot data
-    local is_pen, _ = self:isPenInput(ges)
-    if not is_pen then return false end
-
-    -- Block pen hold gestures while drawing mode is active
-    return true
-end
-
--- Schedule a delayed refresh after writing stops
-function Pencil:scheduleDelayedRefresh()
-    -- Cancel any existing pending refresh
-    self:cancelPendingRefresh()
-
-    -- Schedule new refresh
-    self.pending_refresh = UIManager:scheduleIn(self.refresh_delay_ms / 1000, function()
-        self.pending_refresh = nil
-        -- Do a fast refresh of the whole view to show all recent strokes
-        UIManager:setDirty(self.view, "fast")
-        logger.dbg("Pencil: delayed refresh triggered")
-    end)
-end
-
--- Cancel pending refresh (called when new stroke starts)
-function Pencil:cancelPendingRefresh()
-    if self.pending_refresh then
-        UIManager:unschedule(self.pending_refresh)
-        self.pending_refresh = nil
-    end
-end
 
 -- Schedule a debounced save + bookmark flush after writing pauses.
 function Pencil:scheduleDeferredWork()
@@ -1782,566 +744,6 @@ function Pencil:flushDirtyGroups()
     self.dirty_groups = nil
 end
 
--- Reset color picker tracking (called when pen moves too far)
-function Pencil:resetColorPickerTracking()
-    self.color_picker_start_x = nil
-    self.color_picker_start_y = nil
-    self.color_picker_start_time = nil
-end
-
--- Check if color picker should be shown (called periodically while pen is down)
-function Pencil:checkColorPickerTrigger()
-    -- Gated behind the two experimental flags. At least one must be on for
-    -- the hold-pen-still gesture to produce anything; otherwise the pen
-    -- stays on its last-saved color/width.
-    if not (self.experimental_color_picker or self.experimental_pen_width) then return end
-    if not self.color_picker_start_time then return end
-    if self.color_picker_showing then return end
-
-    local elapsed_ms = time.to_ms(time.now() - self.color_picker_start_time)
-    if elapsed_ms >= COLOR_PICKER_DELAY_MS then
-        -- Time elapsed without moving too far - show color picker
-        self:showColorPicker(self.pen_x, self.pen_y)
-        self:resetColorPickerTracking()
-    end
-end
-
--- Schedule periodic check for color picker trigger
-function Pencil:scheduleColorPickerCheck()
-    if self.color_picker_check_pending then
-        UIManager:unschedule(self.color_picker_check_pending)
-    end
-
-    local plugin = self
-    -- Check every 100ms for trigger
-    self.color_picker_check_pending = UIManager:scheduleIn(0.1, function()
-        plugin.color_picker_check_pending = nil
-        if plugin.pen_down and plugin.color_picker_start_time and not plugin.color_picker_showing then
-            plugin:checkColorPickerTrigger()
-            -- Schedule next check if still waiting
-            if plugin.color_picker_start_time then
-                plugin:scheduleColorPickerCheck()
-            end
-        end
-    end)
-end
-
--- Cancel color picker check
-function Pencil:cancelColorPickerTimer()
-    if self.color_picker_check_pending then
-        UIManager:unschedule(self.color_picker_check_pending)
-        self.color_picker_check_pending = nil
-    end
-    self:resetColorPickerTracking()
-end
-
--- Color picker widget for selecting pen color (and optionally pen width).
--- When `widths` is provided, the widget shows two rows: colors on top,
--- widths below. The width row contains black bars whose vertical thickness
--- matches the actual stroke thickness in device pixels (what-you-see is
--- what-you-draw).
-local ColorPickerWidget = InputContainer:extend {
-    width = nil,
-    height = nil,
-    colors = nil, -- Array of {color, name} objects
-    widths = nil, -- Optional array of {name, width} objects (experimental width picker)
-    current_color_name = nil, -- Currently selected color name (for comparison)
-    current_width = nil, -- Currently selected pen width (for width selection indicator)
-    callback = nil,
-    close_callback = nil,
-    -- Layout constants cached after init so handlePenTap / paintTo don't
-    -- recompute them. Kept on self so tests can read them too.
-    _button_size = nil,
-    _spacing = nil,
-    _row_gap = nil,
-    _padding = nil,
-}
-
--- Build one button (color or width). Returns the InputContainer button, which
--- also stores its own color / width metadata so the callback can route without
--- string-matching on name.
-function ColorPickerWidget:_makeButton(item, button_size, selection_border)
-    -- Selection: colors compare by name, widths compare by width value
-    local is_selected
-    if item.kind == "width" then
-        is_selected = (item.width_value == self.current_width)
-    else
-        is_selected = (item.name == self.current_color_name)
-    end
-    local border_size = is_selected and selection_border or Size.border.thick
-
-    local swatch
-    if item.kind == "width" then
-        -- Truthful preview: a horizontal black bar whose height equals the
-        -- stroke's actual device-pixel thickness. We deliberately do NOT
-        -- scale by Screen:scaleBySize — the stroke itself is drawn in raw
-        -- pixels (see paintRectRGB32 in drawLineSegment), so scaling here
-        -- would lie about the line weight.
-        local inner = button_size - border_size * 2
-        local bar_h = item.width_value
-        local bar_w = math.floor(inner * 0.7)
-        local bar = FrameContainer:new{
-            width = bar_w,
-            height = bar_h,
-            padding = 0,
-            margin = 0,
-            bordersize = 0,
-            background = Blitbuffer.COLOR_BLACK,
-            WidgetContainer:new{
-                dimen = Geom:new{ w = bar_w, h = bar_h },
-            },
-        }
-        swatch = FrameContainer:new{
-            width = button_size,
-            height = button_size,
-            padding = 0,
-            margin = 0,
-            bordersize = border_size,
-            color = Blitbuffer.COLOR_BLACK,
-            background = Blitbuffer.COLOR_WHITE,
-            CenterContainer:new{
-                dimen = Geom:new{ w = inner, h = inner },
-                bar,
-            },
-        }
-    else
-        -- Regular color swatch
-        local border_color = Blitbuffer.COLOR_BLACK
-        if item.name == "Black" then
-            border_color = Blitbuffer.Color8(0x44)
-        end
-        swatch = FrameContainer:new{
-            width = button_size,
-            height = button_size,
-            padding = 0,
-            margin = 0,
-            bordersize = border_size,
-            color = border_color,
-            background = item.color_value,
-            WidgetContainer:new{
-                dimen = Geom:new{ w = button_size - border_size * 2, h = button_size - border_size * 2 },
-            },
-        }
-        if Screen.night_mode and item.name ~= "Black" and item.name ~= "Gray" then
-            swatch.background = swatch.background:invert()
-        end
-    end
-
-    local button = InputContainer:new{
-        dimen = Geom:new{ w = button_size, h = button_size },
-        swatch,
-        kind = item.kind,
-        color_value = item.color_value,  -- nil for width items
-        color_name = item.name,
-        width_value = item.width_value,  -- nil for color items
-    }
-
-    button.ges_events = {
-        TapSelectColor = {
-            GestureRange:new{
-                ges = "tap",
-                range = function() return button.dimen end,
-            },
-        },
-    }
-
-    local widget = self
-    button.onTapSelectColor = function(btn)
-        if widget.callback then
-            widget.callback(btn.color_value, btn.color_name, btn.width_value)
-        end
-        if widget.close_callback then
-            widget.close_callback()
-        end
-        return true
-    end
-
-    return button
-end
-
--- Build a HorizontalGroup row of buttons from an item list. Populates the
--- supplied `info_list` in-tap-index order.
-function ColorPickerWidget:_buildRow(items, button_size, spacing, selection_border, info_list)
-    local group = HorizontalGroup:new{ align = "center" }
-    for i, item in ipairs(items) do
-        if i > 1 then
-            table.insert(group, HorizontalSpan:new{ width = spacing })
-        end
-        local button = self:_makeButton(item, button_size, selection_border)
-        table.insert(group, button)
-        table.insert(info_list, button)
-    end
-    return group
-end
-
-function ColorPickerWidget:init()
-    local button_size = Screen:scaleBySize(36)
-    local spacing = Screen:scaleBySize(8)
-    local row_gap = Screen:scaleBySize(8)  -- vertical gap between color row and width row
-    local padding = Screen:scaleBySize(10)
-    local selection_border = Size.border.thick * 3
-
-    self._button_size = button_size
-    self._spacing = spacing
-    self._row_gap = row_gap
-    self._padding = padding
-
-    -- Build optional color row. `colors` is nil when the color-picker
-    -- experimental flag is off; in that case we render a widths-only picker.
-    local has_colors = self.colors and #self.colors > 0
-    self.color_buttons_info = {}
-    local color_row_group
-    local colors_row_width = 0
-    if has_colors then
-        local color_items = {}
-        for _, color_info in ipairs(self.colors) do
-            table.insert(color_items, {
-                kind = "color",
-                name = color_info.name,
-                color_value = color_info.color,
-            })
-        end
-        color_row_group = self:_buildRow(color_items, button_size, spacing, selection_border, self.color_buttons_info)
-        colors_row_width = #color_items * button_size + (#color_items - 1) * spacing
-    end
-
-    -- Build optional width row
-    local has_widths = self.widths and #self.widths > 0
-    self.width_buttons_info = {}
-    local width_row_group
-    local widths_row_width = 0
-    if has_widths then
-        local width_items = {}
-        for _, width_info in ipairs(self.widths) do
-            table.insert(width_items, {
-                kind = "width",
-                name = width_info.name,
-                width_value = width_info.width,
-            })
-        end
-        width_row_group = self:_buildRow(width_items, button_size, spacing, selection_border, self.width_buttons_info)
-        widths_row_width = #width_items * button_size + (#width_items - 1) * spacing
-    end
-
-    -- Inner width accommodates the wider of the visible rows. Height
-    -- accumulates one button_size per visible row plus a gap when both
-    -- are showing.
-    local visible_rows = (has_colors and 1 or 0) + (has_widths and 1 or 0)
-    local inner_w = math.max(colors_row_width, widths_row_width)
-    self.width = inner_w
-    self.height = visible_rows * button_size + (visible_rows > 1 and row_gap or 0)
-
-    local content
-    if has_colors and has_widths then
-        content = VerticalGroup:new{
-            align = "center",
-            CenterContainer:new{
-                dimen = Geom:new{ w = inner_w, h = button_size },
-                color_row_group,
-            },
-            VerticalSpan:new{ width = row_gap },
-            CenterContainer:new{
-                dimen = Geom:new{ w = inner_w, h = button_size },
-                width_row_group,
-            },
-        }
-    elseif has_colors then
-        content = CenterContainer:new{
-            dimen = Geom:new{ w = inner_w, h = button_size },
-            color_row_group,
-        }
-    else
-        -- widths-only picker (color picker experimental flag off)
-        content = CenterContainer:new{
-            dimen = Geom:new{ w = inner_w, h = button_size },
-            width_row_group,
-        }
-    end
-
-    self.frame = FrameContainer:new{
-        background = Blitbuffer.COLOR_WHITE,
-        bordersize = Size.border.window,
-        padding = padding,
-        content,
-    }
-
-    self[1] = self.frame
-    self.dimen = self.frame:getSize()
-
-    -- Register gesture to close when tapping outside
-    self.ges_events = {
-        TapCloseOutside = {
-            GestureRange:new{
-                ges = "tap",
-                range = function() return Geom:new{
-                    x = 0, y = 0,
-                    w = Screen:getWidth(),
-                    h = Screen:getHeight(),
-                } end,
-            },
-        },
-    }
-end
-
--- Hit-test one row of buttons. `row_y` is the top y of the row in absolute
--- coordinates. Returns the matching button info or nil.
-function ColorPickerWidget:_hitRow(x, y, row_y, info_list)
-    local button_size = self._button_size
-    local spacing = self._spacing
-    if #info_list == 0 then return nil end
-    if y < row_y or y >= row_y + button_size then return nil end
-
-    local row_buttons_width = #info_list * button_size + (#info_list - 1) * spacing
-    local row_start_x = self.dimen.x + (self.dimen.w - row_buttons_width) / 2
-    local relative_x = x - row_start_x
-    if relative_x < 0 or relative_x >= row_buttons_width then return nil end
-
-    local stride = button_size + spacing
-    local idx = math.floor(relative_x / stride) + 1
-    local pos_in_slot = relative_x - (idx - 1) * stride
-    if pos_in_slot >= button_size then return nil end
-    if idx < 1 or idx > #info_list then return nil end
-    return info_list[idx]
-end
-
--- Handle pen/stylus tap on color picker
--- Returns true if the tap was handled (hit a button or was inside picker)
-function ColorPickerWidget:handlePenTap(x, y)
-    if not self.dimen then
-        return false
-    end
-
-    -- Check if tap is inside the widget
-    local inside = x >= self.dimen.x and x < self.dimen.x + self.dimen.w
-            and y >= self.dimen.y and y < self.dimen.y + self.dimen.h
-
-    if not inside then
-        -- Tap outside - close the picker
-        if self.close_callback then
-            self.close_callback()
-        end
-        return true  -- Consume the event to prevent drawing
-    end
-
-    local border = Size.border.window
-    local button_size = self._button_size
-    local row_gap = self._row_gap
-    local padding = self._padding
-
-    -- When colors are hidden (color-picker flag off, width-picker on),
-    -- the widths row slides up to the top-row position. The info-lists
-    -- drive which row is where.
-    local top_row_y = self.dimen.y + border + padding
-    local colors_present = #self.color_buttons_info > 0
-    local widths_row_y = colors_present and (top_row_y + button_size + row_gap) or top_row_y
-
-    local btn = self:_hitRow(x, y, top_row_y, self.color_buttons_info)
-        or self:_hitRow(x, y, widths_row_y, self.width_buttons_info)
-
-    if btn then
-        if self.callback then
-            self.callback(btn.color_value, btn.color_name, btn.width_value)
-        end
-        if self.close_callback then
-            self.close_callback()
-        end
-        return true
-    end
-
-    -- Inside picker but didn't hit a button - still consume the event
-    return true
-end
-
--- Handle tap - close if outside the widget
-function ColorPickerWidget:onTapCloseOutside(_, ges)
-    if ges and ges.pos and self.dimen then
-        -- Check if tap is inside the widget using coordinate comparison
-        local x, y = ges.pos.x, ges.pos.y
-        local inside = x >= self.dimen.x and x < self.dimen.x + self.dimen.w
-                and y >= self.dimen.y and y < self.dimen.y + self.dimen.h
-        if inside then
-            -- Tap is inside, let the color buttons handle it
-            return false
-        end
-    end
-    -- Tap is outside, close the widget without changing color
-    if self.close_callback then
-        self.close_callback()
-    end
-    return true
-end
-
--- Update button dimens for one row so individual TapSelectColor gesture ranges
--- match the painted positions. Mirrors the centered layout built in init().
-function ColorPickerWidget:_placeRow(info_list, paint_x, frame_inner_width, padding, border, row_y)
-    if #info_list == 0 then return end
-    local button_size = self._button_size
-    local spacing = self._spacing
-    local total_buttons_width = #info_list * button_size + (#info_list - 1) * spacing
-    local row_start_x = paint_x + border + padding + (frame_inner_width - total_buttons_width) / 2
-    for i, btn in ipairs(info_list) do
-        btn.dimen.x = row_start_x + (i - 1) * (button_size + spacing)
-        btn.dimen.y = row_y
-    end
-end
-
-function ColorPickerWidget:paintTo(bb, x, y)
-    -- Use absolute position from dimen if set, otherwise use passed coordinates
-    local paint_x = self.dimen and self.dimen.x or x
-    local paint_y = self.dimen and self.dimen.y or y
-
-    -- Paint the frame at the absolute position
-    self.frame:paintTo(bb, paint_x, paint_y)
-
-    if not self.color_buttons_info then return end
-
-    local button_size = self._button_size
-    local row_gap = self._row_gap
-    local padding = self._padding
-    local border = Size.border.window
-    local frame_inner_width = self.dimen.w - 2 * padding - 2 * border
-
-    -- Symmetric with handlePenTap: widths slide up to the top slot when
-    -- no colors are visible.
-    local top_row_y = paint_y + border + padding
-    local colors_present = #self.color_buttons_info > 0
-
-    if colors_present then
-        self:_placeRow(self.color_buttons_info, paint_x, frame_inner_width, padding, border, top_row_y)
-    end
-
-    if self.width_buttons_info and #self.width_buttons_info > 0 then
-        local widths_row_y = colors_present and (top_row_y + button_size + row_gap) or top_row_y
-        self:_placeRow(self.width_buttons_info, paint_x, frame_inner_width, padding, border, widths_row_y)
-    end
-end
-
-function ColorPickerWidget:onCloseWidget()
-    UIManager:setDirty(nil, "ui", self.dimen)
-end
-
--- Show color picker popup near the pen position
-function Pencil:showColorPicker(x, y)
-    if self.color_picker_showing then return end
-
-    -- Discard any current stroke that was made while holding still
-    -- The user was holding still to trigger color picker, not intentionally drawing
-    if self.current_stroke then
-        self.current_stroke = nil
-        -- Repaint to remove the stroke from screen immediately
-        self.view:paintTo(Screen.bb, 0, 0)
-        self:paintTo(Screen.bb, 0, 0)
-        Screen:refreshUI(0, 0, Screen:getWidth(), Screen:getHeight())
-    end
-
-    self.color_picker_showing = true
-
-    local plugin = self
-
-    -- Which rows to render is driven by the two experimental toggles,
-    -- independently. The hold-pen-still gesture only gets here when at
-    -- least one of them is on (see checkColorPickerTrigger), so at least
-    -- one row is guaranteed non-empty.
-    local show_colors = self.experimental_color_picker
-    local show_widths = self.experimental_pen_width
-    local colors_for_picker = show_colors and self.available_colors or nil
-    local widths_for_picker = show_widths and self.available_widths or nil
-
-    -- Picker uses up to two rows (colors on top, widths below). Row width
-    -- is the wider of the two visible rows; height accumulates one
-    -- button_size per visible row plus a gap between them.
-    local button_size = Screen:scaleBySize(36)
-    local spacing = Screen:scaleBySize(8)
-    local row_gap = Screen:scaleBySize(8)
-    local padding = Screen:scaleBySize(10)
-    local border = Size.border.window
-    local colors_row_width = show_colors and
-        (#self.available_colors * button_size + (#self.available_colors - 1) * spacing) or 0
-    local widths_row_width = show_widths and
-        (#self.available_widths * button_size + (#self.available_widths - 1) * spacing) or 0
-    local buttons_width = math.max(colors_row_width, widths_row_width)
-    local picker_width = buttons_width + padding * 2 + border * 2
-    local rows = (show_colors and 1 or 0) + (show_widths and 1 or 0)
-    local picker_height = rows * button_size + padding * 2 + border * 2
-    if rows > 1 then
-        picker_height = picker_height + row_gap
-    end
-    local margin_above = Screen:scaleBySize(30)  -- Gap between picker and pen
-    local screen_margin = 10  -- Minimum margin from screen edges
-
-    -- Try to position above the pen first, centered horizontally
-    local picker_x = x - picker_width / 2
-    local picker_y = y - picker_height - margin_above
-
-    -- Adjust horizontal position to keep picker fully on screen
-    if picker_x < screen_margin then
-        picker_x = screen_margin
-    end
-    if picker_x + picker_width > Screen:getWidth() - screen_margin then
-        picker_x = Screen:getWidth() - picker_width - screen_margin
-    end
-
-    -- If no room above, position below the pen
-    if picker_y < screen_margin then
-        picker_y = y + margin_above
-    end
-
-    -- Final check: ensure it fits on screen vertically
-    if picker_y + picker_height > Screen:getHeight() - screen_margin then
-        picker_y = Screen:getHeight() - picker_height - screen_margin
-    end
-
-    local color_picker = ColorPickerWidget:new{
-        colors = colors_for_picker,
-        widths = widths_for_picker,
-        current_color_name = self.tool_settings[TOOL_PEN].color_name,
-        current_width = self.tool_settings[TOOL_PEN].width,
-        callback = function(color_value, color_name, width_value)
-            -- Width taps are routed through width_value; color taps leave it nil.
-            -- This avoids the string-match ambiguity the earlier prototype had.
-            if width_value then
-                plugin:setPenWidth(width_value)
-                UIManager:show(InfoMessage:new{
-                    text = T(_("Pen width: %1"), width_value),
-                    timeout = 1,
-                })
-                return
-            end
-
-            plugin:setPenColor(color_value, color_name)
-
-            -- Display white as the color name if black is picked in night mode
-            if Screen.night_mode and color_name == "Black" then
-                color_name = "White"
-            end
-
-            UIManager:show(InfoMessage:new{
-                text = T(_("Pen color: %1"), color_name),
-                timeout = 1,
-            })
-        end,
-        close_callback = function()
-            plugin.color_picker_showing = false
-            UIManager:close(plugin.color_picker_widget)
-            plugin.color_picker_widget = nil
-            -- Refresh to clean up
-            UIManager:setDirty(plugin.view, "ui")
-        end,
-    }
-
-    -- Position the widget at the calculated coordinates
-    -- Set dimen with absolute position before showing
-    color_picker.dimen = color_picker.dimen or Geom:new{}
-    color_picker.dimen.x = picker_x
-    color_picker.dimen.y = picker_y
-
-    self.color_picker_widget = color_picker
-
-    UIManager:show(self.color_picker_widget)
-    UIManager:setDirty(self.color_picker_widget, "ui")
-
-    logger.dbg("Pencil: color picker shown at", picker_x, picker_y)
-end
 
 -- Set pen color
 function Pencil:setPenColor(color, color_name)
@@ -2351,139 +753,20 @@ function Pencil:setPenColor(color, color_name)
     self:saveSettings()
 end
 
--- Set pen width. Only callable while experimental_pen_width is on
--- (the picker is the only UI path that invokes this).
+-- Set pen width
 function Pencil:setPenWidth(width)
     self.tool_settings[TOOL_PEN].width = width
     logger.info("Pencil: setPenWidth - width =", width)
     self:saveSettings()
 end
 
--- Handle initial touch - fires IMMEDIATELY on first contact
--- This is critical for capturing the start of strokes without delay
--- NOTE: For pen/highlighter, raw input hook handles drawing directly for lowest latency
--- This handler blocks gestures and is a backup if raw input not working
-function Pencil:onDrawTouch(ges)
-    if not self:isEnabled() or self:isOverlayActive() then return false end
 
-    -- Check if this is a finger touch (not pen) - let gesture system handle it
-    local is_pen, _ = self:isPenInput(ges)
-    if not is_pen then
-        return false
-    end
-
-    -- Check if raw input hook detected pen - if so, block gesture but don't duplicate
-    -- This is the primary pen detection method (lowest latency)
-    if self.pen_down then
-        -- Raw input is handling drawing - just block the gesture
-        self:cancelPendingRefresh()
-        return true
-    end
-
-    -- Fallback: check pen input via gesture system's slot data
-    local is_pen, is_eraser_end, is_highlighter = self:isPenInput(ges)
-    if not is_pen then return false end
-
-    -- Cancel any pending refresh - user is still writing
-    self:cancelPendingRefresh()
-
-    local effective_tool = self:getEffectiveTool(is_eraser_end, is_highlighter)
-
-    -- For eraser, we handle in pan (need movement to erase)
-    if effective_tool == TOOL_ERASER then
-        return true  -- Block but don't start stroke
-    end
-
-    -- Fallback: handle via gesture system if raw input not working
-    local page = self:getCurrentPage()
-
-    -- If side button is held for highlighting
-    if self.side_button_down then
-        self.side_button_used_for_highlight = true
-    end
-
-    -- Start new stroke immediately with first point
-    local tool_settings = self.tool_settings[effective_tool] or self.tool_settings[TOOL_PEN]
-    self.current_stroke = {
-        page = page,
-        tool = effective_tool,
-        points = { { x = ges.pos.x, y = ges.pos.y } },
-        width = tool_settings.width,
-        color = tool_settings.color,
-        color_name = tool_settings.color_name,
-        alpha = tool_settings.alpha,
-        datetime = os.time(),
-    }
-
-    -- Draw first point to framebuffer - NO REFRESH during drawing
-    -- E-ink displays show "ghost" pixels when framebuffer changes, providing visual feedback
-    -- Refresh only happens after user stops writing (delayed refresh)
-    local width = tool_settings.width
-    local color = tool_settings.color
-    local half_w = math.floor(width / 2)
-    Screen.bb:paintRectRGB32(ges.pos.x - half_w, ges.pos.y - half_w, width, width, color)
-
-    return true
-end
-
--- Check if this is a stylus/pen event (not finger)
--- Returns: is_pen (boolean), is_eraser_end (boolean), is_highlighter (boolean)
-function Pencil:isPenInput(ges)
-    if Device:isEmulator() then
-        return true, false, false
-    end
-
-    local Input = Device.input
-    if not Input or not Input.pen_slot then
-        return false, false, false
-    end
-
-    local TOOL_TYPE_PEN = 1
-    local TOOL_TYPE_ERASER = 2
-    local TOOL_TYPE_HIGHLIGHTER = 3
-
-    local pen_slot_data = Input:getMtSlot(Input.pen_slot)
-    if pen_slot_data and pen_slot_data.id and pen_slot_data.id ~= -1 then
-        if pen_slot_data.tool == TOOL_TYPE_PEN then
-            return true, false, false
-        elseif pen_slot_data.tool == TOOL_TYPE_ERASER then
-            return true, true, false
-        elseif pen_slot_data.tool == TOOL_TYPE_HIGHLIGHTER then
-            return true, false, true
-        end
-    end
-
-    return false, false, false
-end
-
--- Get the effective tool (considers physical eraser end and side button)
-function Pencil:getEffectiveTool(is_eraser_end, is_highlighter)
-    -- Check both the tool type detection AND the BTN_TOOL_RUBBER state
-    if self.eraser_tool_active or ((self.swap_eraser_and_highlighter and is_highlighter) or (not self.swap_eraser_and_highlighter and is_eraser_end)) then
-        return TOOL_ERASER
-    end
-
-    -- Side button held = highlighter mode (for hold+drag highlighting)
-    if self.side_button_down or ((self.swap_eraser_and_highlighter and is_eraser_end) or (not self.swap_eraser_and_highlighter and is_highlighter)) then
-        return TOOL_HIGHLIGHTER
-    end
-
-    return self.current_tool
-end
-
--- Called on tap - create a dot or erase at point
-function Pencil:onDrawTap(ges)
-    if not self:isEnabled() or self:isOverlayActive() then return false end
-
-    -- If raw input detected pen recently, block tap to prevent navigation
-    -- Note: pen_down will be false by tap time, but we may have just drawn
-    -- We should block taps if there's a current stroke or recent drawing
-    if self.current_stroke then
-        return true  -- Block tap while stroke in progress
-    end
-
-    -- Rotation badge hit-test: consume taps (pen or finger) over the camera
-    -- badge of a stale-rotation annotation and open its saved image.
+-- Tap handler kept for the rotation-badge feature (rolling docs): consume
+-- taps over the camera badge of a stale-rotation annotation and open its
+-- saved image. All drawing input now arrives via the Onyx pen bridge, so
+-- this is the only touch zone the plugin still registers.
+function Pencil:onBadgeTap(ges)
+    if self:isOverlayActive() then return false end
     if ges and ges.pos then
         local hit = self:findGroupBadgeAtPoint(ges.pos.x, ges.pos.y)
         if hit then
@@ -2493,219 +776,9 @@ function Pencil:onDrawTap(ges)
             return true
         end
     end
-
-    -- Check if finger tap - let gesture system handle it
-    local is_pen, is_eraser_end, is_highlighter = self:isPenInput(ges)
-    if not is_pen then
-        return false
-    end
-
-    local page = self:getCurrentPage()
-    local effective_tool = self:getEffectiveTool(is_eraser_end, is_highlighter)
-    logger.dbg("Pencil: onDrawTap - effective_tool =", effective_tool)
-
-    -- Log to debug file for analysis
-    self:writeDebugLog(string.format("=== TAP at (%d, %d) ===", ges.pos.x, ges.pos.y))
-    self:writeDebugLog(string.format("  is_eraser_end=%s eraser_tool_active=%s effective_tool=%s",
-        tostring(is_eraser_end), tostring(self.eraser_tool_active), effective_tool))
-
-    if effective_tool == TOOL_ERASER then
-        -- Eraser: delete strokes near tap point
-        logger.info("Pencil: eraser tap at", ges.pos.x, ges.pos.y, "page =", page)
-        local erased = self:eraseAtPoint(ges.pos.x, ges.pos.y, page)
-        if erased then
-            logger.info("Pencil: erased", #erased, "strokes")
-            table.insert(self.undo_stack, { type = "delete", strokes = erased })
-            self:saveStrokes()
-            UIManager:setDirty(self.view, "ui")
-        else
-            logger.info("Pencil: eraser tap found no strokes to erase")
-        end
-        return true
-    end
-
-    -- Pen or Highlighter: create a dot
-    local tool_settings = self.tool_settings[effective_tool] or self.tool_settings[TOOL_PEN]
-    local stroke = {
-        page = page,
-        tool = effective_tool,
-        points = { { x = ges.pos.x, y = ges.pos.y } },
-        width = tool_settings.width,
-        color = tool_settings.color,
-        alpha = tool_settings.alpha,
-        datetime = os.time(),
-    }
-
-    table.insert(self.strokes, stroke)
-    self:indexStroke(#self.strokes, page)
-    self:saveStrokes()
-
-    -- Add to undo stack
-    table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
-
-    -- Draw directly to screen buffer
-    self:renderStroke(Screen.bb, stroke)
-
-    -- Direct framebuffer refresh for instant feedback
-    local w = stroke.width
-    Screen:refreshFast(ges.pos.x - w, ges.pos.y - w, w * 2, w * 2)
-
-    return true
+    return false
 end
 
--- Called during pan - continues stroke started by onDrawTouch
--- NOTE: For pen/highlighter, raw input hook handles drawing directly for lowest latency
--- This handler blocks gestures and handles eraser mode
-function Pencil:onDrawPan(ges)
-    if not self:isEnabled() or self:isOverlayActive() then return false end
-
-    -- Check if raw input hook detected pen - if so, block gesture
-    -- Raw input handles all drawing; this just needs to block swipe/pan gestures
-    if self.pen_down then
-        return true  -- Block pan gesture, raw input is drawing
-    end
-
-    -- Fallback: check pen input via gesture system's slot data
-    local is_pen, is_eraser_end, is_highlighter = self:isPenInput(ges)
-    if not is_pen then return false end
-
-    local page = self:getCurrentPage()
-    local effective_tool = self:getEffectiveTool(is_eraser_end, is_highlighter)
-
-    -- If side button is held and we're drawing, mark it as used for highlighting
-    if self.side_button_down and effective_tool == TOOL_HIGHLIGHTER then
-        self.side_button_used_for_highlight = true
-    end
-
-    -- Eraser mode: erase along path (raw input doesn't handle eraser)
-    if effective_tool == TOOL_ERASER then
-        if not self.eraser_deleted then
-            self.eraser_deleted = {}
-        end
-
-        local deleted = self:eraseAtPoint(ges.pos.x, ges.pos.y, page)
-        if deleted then
-            for _, stroke in ipairs(deleted) do
-                table.insert(self.eraser_deleted, stroke)
-            end
-            self.view:paintTo(Screen.bb, 0, 0)
-            Screen:refreshUI()
-        end
-        return true
-    end
-
-    -- Fallback: handle via gesture system if raw input not working
-    local tool_settings = self.tool_settings[effective_tool] or self.tool_settings[TOOL_PEN]
-
-    -- Stroke should already exist from onDrawTouch, but handle fallback cases
-    if not self.current_stroke or self.current_stroke.page ~= page or self.current_stroke.tool ~= effective_tool then
-        -- Fallback: create stroke if touch event was missed or context changed
-        logger.dbg("Pencil: onDrawPan creating fallback stroke")
-        self.current_stroke = {
-            page = page,
-            tool = effective_tool,
-            points = {},
-            width = tool_settings.width,
-            color = tool_settings.color,
-            color_name = tool_settings.color_name,
-            alpha = tool_settings.alpha,
-            datetime = os.time(),
-        }
-        -- Use start_pos if available for the first point
-        if ges.start_pos then
-            table.insert(self.current_stroke.points, { x = ges.start_pos.x, y = ges.start_pos.y })
-        end
-    end
-
-    -- Add current point to stroke
-    local point = { x = ges.pos.x, y = ges.pos.y }
-    table.insert(self.current_stroke.points, point)
-
-    -- Draw the new segment to framebuffer - NO REFRESH during drawing
-    -- E-ink shows ghost pixels, refresh happens on pan_release
-    local n = #self.current_stroke.points
-    local width = self.current_stroke.width
-    local color = self.current_stroke.color
-
-    if n >= 2 then
-        local p1 = self.current_stroke.points[n - 1]
-        local p2 = self.current_stroke.points[n]
-
-        if effective_tool == TOOL_HIGHLIGHTER then
-            self:drawHighlighterSegment(Screen.bb, p1.x, p1.y, p2.x, p2.y, width, color)
-        else
-            self:drawLineSegment(Screen.bb, p1.x, p1.y, p2.x, p2.y, width, color)
-        end
-    elseif n == 1 then
-        local p = self.current_stroke.points[1]
-        local half_w = math.floor(width / 2)
-        Screen.bb:paintRectRGB32(p.x - half_w, p.y - half_w, width, width, color)
-    end
-
-    return true
-end
-
--- Called when pan ends - finalize stroke
--- NOTE: For pen/highlighter, raw input hook may have already finalized the stroke
-function Pencil:onDrawPanRelease(ges)
-    if not self:isEnabled() or self:isOverlayActive() then return false end
-
-    -- Let finger releases be handled by gesture system
-    local is_pen, is_eraser_end, is_highlighter = self:isPenInput(ges)
-    if not is_pen then
-        return false
-    end
-
-    local effective_tool = self:getEffectiveTool(is_eraser_end, is_highlighter)
-
-    -- Log pan end to debug file
-    self:writeDebugLog(string.format("=== PAN END at (%d, %d) ===", ges.pos.x, ges.pos.y))
-    self:writeDebugLog(string.format("  is_eraser_end=%s eraser_tool_active=%s effective_tool=%s",
-        tostring(is_eraser_end), tostring(self.eraser_tool_active), effective_tool))
-
-    -- Handle eraser pan release (raw input doesn't handle eraser)
-    if effective_tool == TOOL_ERASER then
-        if self.eraser_deleted and #self.eraser_deleted > 0 then
-            -- Add deleted strokes to undo stack
-            table.insert(self.undo_stack, { type = "delete", strokes = self.eraser_deleted })
-            self:saveStrokes()
-        end
-        -- Always refresh screen after erasing to clear any visual artifacts
-        UIManager:setDirty(self.view, "partial")
-        self.eraser_deleted = nil
-        return true
-    end
-
-    -- For pen/highlighter: raw input hook already finalized the stroke
-    -- Just consume the event and ensure delayed refresh is scheduled
-    if not self.current_stroke then
-        -- Raw input already handled it, just schedule refresh if not already pending
-        self:scheduleDelayedRefresh()
-        return true
-    end
-
-    -- Fallback: finalize stroke via gesture system
-    if #self.current_stroke.points >= 1 then
-        -- Finalize the stroke
-        table.insert(self.strokes, self.current_stroke)
-        self:indexStroke(#self.strokes, self.current_stroke.page)
-        self:saveStrokes()
-
-        -- Add to undo stack
-        table.insert(self.undo_stack, { type = "add", stroke_idx = #self.strokes })
-        self:assignStrokeToGroup(#self.strokes)
-
-        logger.dbg("Pencil: stroke completed with", #self.current_stroke.points, "points")
-    end
-
-    self.current_stroke = nil
-
-    -- Schedule delayed refresh - will fire after user stops writing
-    -- If user starts another stroke, the refresh will be canceled and rescheduled
-    self:scheduleDelayedRefresh()
-
-    return true
-end
 
 -- Get current page number (stable reference for both paged and rolling modes)
 function Pencil:getCurrentPage()
@@ -3919,10 +1992,8 @@ function Pencil:paintTo(bb, x, y)
         end
     end
 
-    -- Render current stroke being drawn (only if on current page)
-    if self.current_stroke and self.current_stroke.page == page then
-        self:renderStroke(bb, self.current_stroke)
-    end
+    -- No in-progress stroke rendering: while writing, the Onyx SDK renders
+    -- the live stroke itself (hardware preview).
 end
 
 -- Get the pencil strokes file path for this document
@@ -4096,8 +2167,6 @@ end
 function Pencil:onCloseDocument()
     logger.info("Pencil: onCloseDocument called, strokes count =", #self.strokes)
 
-    -- Cancel any pending refresh
-    self:cancelPendingRefresh()
     -- Drop any scheduled debounced save - we save unconditionally below.
     self:cancelPendingSave()
     self.dirty_groups = nil
