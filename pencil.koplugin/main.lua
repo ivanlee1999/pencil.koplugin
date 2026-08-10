@@ -24,6 +24,22 @@ if not Device:isTouchDevice() then
     return { disabled = true }
 end
 
+-- Stylus input arrives exclusively through the Onyx pen bridge in the forked
+-- android-luajit-launcher (android.penStart/penStop/penFetchStrokes/...).
+-- penIsSupported is nil on a stock KOReader APK and false on non-Onyx
+-- hardware. Support can't change at runtime, so probe once at load.
+-- The emulator is allowed through (display-only) for development.
+local android_ok, android = false, nil
+if Device:isAndroid() then
+    android_ok, android = pcall(require, "android")
+end
+local pen_supported = android_ok and android.penIsSupported ~= nil
+    and android.penIsSupported()
+
+if not pen_supported and not Device:isEmulator() then
+    return { disabled = true }
+end
+
 -- Tool types
 local TOOL_PEN = "pen"
 local TOOL_HIGHLIGHTER = "highlighter"
@@ -32,6 +48,25 @@ local TOOL_ERASER = "eraser"
 -- Annotation grouping constants
 local GROUP_TIME_THRESHOLD_S = 10   -- seconds between strokes to be grouped
 local GROUP_SPATIAL_THRESHOLD = 200 -- pixels between bboxes to be grouped
+
+-- Pen bridge constants
+local POLL_INTERVAL_S = 0.25  -- stroke-queue poll cadence while drawing
+
+-- Android color ints (0xAARRGGBB) for the hardware stroke preview, keyed by
+-- the same names as available_colors (Blitbuffer colors for the software
+-- render). The two must stay in sync.
+local PEN_ANDROID_COLORS = {
+    Black = 0xFF000000,
+    Red = 0xFFFF3300,
+    Orange = 0xFFFF8800,
+    Yellow = 0xFFFFFF33,
+    Green = 0xFF00AA66,
+    Olive = 0xFF88FF77,
+    Cyan = 0xFF00FFEE,
+    Blue = 0xFF0066FF,
+    Purple = 0xFFEE00FF,
+    Gray = 0xFF888888,
+}
 
 -- Annotation image constants
 local IMAGE_CAPTURE_V_MARGIN_PX = 24     -- vertical padding around bbox before clamping
@@ -57,6 +92,13 @@ local Pencil = InputContainer:extend{
     current_tool = TOOL_PEN,
     touch_zones_registered = false,
     undo_stack = {},     -- For undo functionality
+
+    -- Pen bridge state (see the orchestration section)
+    pen_bridge_running = false,
+    pen_session_open = false,
+    pen_active = false,
+    pen_snapshot = nil,
+    poll_task = nil,
 
     -- Debounced save - coalesces full O(N) serialization across consecutive strokes.
     -- Force-flushed on page change, close, and the deferred-work scheduler.
@@ -218,12 +260,16 @@ function Pencil:onPencilToggleEnabled()
     self:setEnabled(not enabled)
     if self:isEnabled() then
         self:setupPenInput()
+        self:startPenBridge()
         UIManager:show(InfoMessage:new{
             text = _("Pencil enabled"),
             timeout = 1,
         })
     else
+        self:stopPenBridge()
         self:teardownPenInput()
+        -- repaint so the software-rendered strokes replace any hardware ink
+        UIManager:setDirty(self.view.dialog, "partial")
         UIManager:show(InfoMessage:new{
             text = _("Pencil disabled"),
             timeout = 1,
@@ -250,8 +296,12 @@ function Pencil:onPencilSelectEraser()
     return true
 end
 
+-- Dispatcher/gesture undo can fire without a menu open (which would have
+-- paused the pen), so wrap it.
 function Pencil:onPencilUndo()
-    self:undoLastStroke()
+    self:withPenPaused(function()
+        self:undoLastStroke()
+    end)
     return true
 end
 
@@ -300,6 +350,366 @@ function Pencil:endRawStroke()
         end
     end
     self.current_stroke = nil
+end
+
+--[[ ------------------------------------------------------------------------
+Onyx pen bridge orchestration.
+
+While raw drawing is enabled the SDK renders the live stroke itself with
+native latency and SUPPRESSES normal framebuffer updates, so the pen must be
+paused before anything KOReader paints (dialogs, page turns, zoom changes)
+and resumed afterwards. Finished strokes are polled from the Java stroke
+queue as JSON batches and ingested through the regular endRawStroke fan-out.
+
+State:
+  pen_bridge_running - mode wiring active (UIManager patched, poll running)
+  pen_session_open   - java raw-drawing session open (penStart..penStop)
+  pen_active         - raw drawing currently enabled (not paused)
+  pen_snapshot       - view transform frozen at the current session's start
+------------------------------------------------------------------------ ]]--
+
+-- Screen rect the pen may draw in: the page area, footer excluded.
+function Pencil:getPenRect()
+    local view = self.view
+    if self.ui.paging and not view.page_scroll then
+        -- single-page mode: visible_area already excludes the footer
+        return {
+            x = view.state.offset.x,
+            y = view.state.offset.y,
+            w = view.visible_area.w,
+            h = view.visible_area.h,
+        }
+    end
+    local footer_h = 0
+    if view.footer_visible and view.footer and view.footer.settings
+        and not view.footer.settings.reclaim_height then
+        footer_h = view.footer:getHeight()
+    end
+    return { x = 0, y = 0, w = view.dimen.w, h = view.dimen.h - footer_h }
+end
+
+-- Freeze the view transform for the lifetime of one pen session. Strokes
+-- fetched later are mapped through this snapshot, so a page turn between
+-- pen-up and the next poll can't mis-attribute them.
+function Pencil:takeSnapshot()
+    local view = self.view
+    if not self.ui.paging then
+        return { mode = "rolling", page = self:getCurrentPage() }
+    end
+    local snap = {
+        mode = "paging",
+        gap = view.page_gap and view.page_gap.height or 0,
+        states = {},
+    }
+    if view.page_scroll then
+        for _i, state in ipairs(view.page_states) do
+            table.insert(snap.states, {
+                page = state.page,
+                zoom = state.zoom,
+                off_x = state.offset.x,
+                off_y = state.offset.y,
+                va_x = state.visible_area.x,
+                va_y = state.visible_area.y,
+                va_h = state.visible_area.h,
+            })
+        end
+    else
+        local state = view.state
+        table.insert(snap.states, {
+            page = state.page,
+            zoom = state.zoom,
+            off_x = state.offset.x,
+            off_y = state.offset.y,
+            va_x = view.visible_area.x,
+            va_y = view.visible_area.y,
+            va_h = view.visible_area.h,
+        })
+    end
+    return snap
+end
+
+-- Map a bridge point (screen px) through a snapshot.
+-- Returns page, x, y (screen coords for now; nil when unmappable).
+function Pencil:mapPenPoint(snap, x_s, y_s)
+    if snap.mode == "rolling" then
+        return snap.page, x_s, y_s
+    end
+    local y = y_s
+    for _i, st in ipairs(snap.states) do
+        if y < st.va_h + st.off_y then
+            return st.page, x_s, y_s
+        end
+        y = y - st.va_h - snap.gap
+    end
+end
+
+-- Compare the live view geometry against the pen session's snapshot.
+-- Partial scrolls in scroll mode rebuild page_states without emitting any
+-- event, so the poll task re-anchors on mismatch.
+function Pencil:snapshotStillValid()
+    local snap = self.pen_snapshot
+    if not snap then return false end
+    local live = self:takeSnapshot()
+    if live.mode ~= snap.mode then return false end
+    if snap.mode == "rolling" then
+        return live.page == snap.page
+    end
+    if #live.states ~= #snap.states or live.gap ~= snap.gap then
+        return false
+    end
+    for i, a in ipairs(snap.states) do
+        local b = live.states[i]
+        if a.page ~= b.page or a.zoom ~= b.zoom
+            or a.off_x ~= b.off_x or a.off_y ~= b.off_y
+            or a.va_x ~= b.va_x or a.va_y ~= b.va_y or a.va_h ~= b.va_h then
+            return false
+        end
+    end
+    return true
+end
+
+-- Send current tool config to the bridge. Applied java-side at the next
+-- enable (enabling raw drawing resets config to firmware defaults, so the
+-- bridge re-sends it after every penStart/penResume).
+function Pencil:pushPenConfig()
+    local pen = self.tool_settings[TOOL_PEN]
+    android.penSetStrokeWidth(pen.width)
+    android.penSetStrokeColor(PEN_ANDROID_COLORS[pen.color_name] or PEN_ANDROID_COLORS.Black)
+    android.penSetEraser(self.current_tool == TOOL_ERASER)
+end
+
+function Pencil:resumePen()
+    if not self.pen_bridge_running or self.pen_active then return end
+    -- only draw when the reader itself is on top: no dialogs, no menus
+    if self:isOverlayActive() then return end
+    -- drain strokes queued between the last flush and the pause/stop:
+    -- they belong to the previous snapshot, not the new one
+    if self.pen_snapshot and android.penHasNewStrokes() then
+        self:ingestBatch()
+    end
+    self:pushPenConfig()
+    if self.pen_session_open and self:snapshotStillValid() then
+        -- cheap path: geometry unchanged, session still open
+        android.penResume()
+    else
+        local rect = self:getPenRect()
+        android.penStart(rect.x, rect.y, rect.w, rect.h)
+        self.pen_session_open = true
+        self.pen_snapshot = self:takeSnapshot()
+    end
+    self.pen_active = true
+end
+
+function Pencil:pausePen()
+    if not self.pen_active then return end
+    self:ingestBatch()
+    android.penPause()
+    self.pen_active = false
+end
+
+function Pencil:schedulePenResume()
+    if not self.pen_bridge_running then return end
+    -- let any pending repaint land first, then re-enable raw drawing
+    UIManager:tickAfterNext(function() self:resumePen() end)
+end
+
+-- Pause + full re-anchor: for events that change the page geometry.
+function Pencil:reanchorPen()
+    if not self.pen_bridge_running then return end
+    self:pausePen()
+    self.pen_snapshot = nil  -- force penStart with a fresh rect on resume
+    self:schedulePenResume()
+end
+
+-- Run fn with the pen paused, repaint, then resume. For pen-affecting work
+-- triggered outside a menu (menus already pause via the UIManager patch).
+function Pencil:withPenPaused(fn)
+    if not self.pen_active then
+        fn()
+        return
+    end
+    self:pausePen()
+    fn()
+    UIManager:setDirty(self.view.dialog, "partial")
+    self:schedulePenResume()
+end
+
+--[[ polling / ingestion ]]--
+
+function Pencil:startPolling()
+    if self.poll_task then return end
+    self.poll_task = function()
+        if not self.pen_bridge_running then return end
+        if self.pen_active then
+            if android.penHasNewStrokes() then
+                self:ingestBatch()
+            end
+            if self._erase_dirty then
+                -- erasing changed stored strokes: repaint so they disappear
+                self._erase_dirty = nil
+                self:pausePen()
+                UIManager:setDirty(self.view.dialog, "partial")
+                self:schedulePenResume()
+            elseif not self:snapshotStillValid() then
+                -- silent geometry change (e.g. partial scroll): re-anchor
+                self:pausePen()
+                self.pen_snapshot = nil
+                self:schedulePenResume()
+            end
+        end
+        UIManager:scheduleIn(POLL_INTERVAL_S, self.poll_task)
+    end
+    UIManager:scheduleIn(POLL_INTERVAL_S, self.poll_task)
+end
+
+function Pencil:stopPolling()
+    if self.poll_task then
+        UIManager:unschedule(self.poll_task)
+        self.poll_task = nil
+    end
+end
+
+-- Drain the bridge stroke queue and ingest each stroke through the regular
+-- endRawStroke fan-out (index, undo, grouping, deferred save).
+function Pencil:ingestBatch()
+    if not android.penHasNewStrokes() then return end
+    local snap = self.pen_snapshot
+    if not snap then return end -- keep the queue; fetching would discard it
+    local rapidjson = require("rapidjson")
+    local ok, batch = pcall(rapidjson.decode, android.penFetchStrokes())
+    if not ok or type(batch) ~= "table" then
+        logger.warn("Pencil: bad stroke payload from pen bridge", batch)
+        return
+    end
+    for _i, s in ipairs(batch) do
+        local pts, page = {}, nil
+        for _j, p in ipairs(s.points or {}) do
+            local pg, x, y = self:mapPenPoint(snap, p[1], p[2])
+            if pg then
+                page = page or pg
+                -- strokes crossing a page boundary keep the first page's part
+                if pg == page then
+                    table.insert(pts, { x = x, y = y, p = p[3] })
+                end
+            end
+        end
+        if page and #pts > 0 then
+            if s.eraser then
+                self:applyEraserPath(page, pts)
+            else
+                self:startRawStroke(page)
+                self.current_stroke.points = pts
+                self:endRawStroke()
+            end
+        end
+    end
+end
+
+-- Erase along a bridge-delivered eraser path: one undo entry per path.
+function Pencil:applyEraserPath(page, pts)
+    local all_deleted = {}
+    for _i, pt in ipairs(pts) do
+        local deleted = self:eraseAtPoint(pt.x, pt.y, page)
+        if deleted then
+            for _j, stroke in ipairs(deleted) do
+                table.insert(all_deleted, stroke)
+            end
+        end
+    end
+    if #all_deleted > 0 then
+        table.insert(self.undo_stack, { type = "delete", strokes = all_deleted })
+        self:scheduleDeferredWork()
+        self._erase_dirty = true
+    end
+end
+
+--[[ lifecycle ]]--
+
+function Pencil:startPenBridge()
+    if self.pen_bridge_running or not pen_supported then return end
+    self.pen_bridge_running = true
+    self:patchUIManager()
+    self:startPolling()
+    self:resumePen()
+    logger.info("Pencil: pen bridge started")
+end
+
+function Pencil:stopPenBridge()
+    if not self.pen_bridge_running then return end
+    self:pausePen() -- flushes pending strokes first
+    self.pen_bridge_running = false
+    android.penStop()
+    self.pen_session_open = false
+    self.pen_snapshot = nil
+    self:stopPolling()
+    self:unpatchUIManager()
+    logger.info("Pencil: pen bridge stopped")
+end
+
+-- Anything KOReader paints while raw drawing is enabled would be swallowed
+-- by the SDK (or scribbled over). Wrap UIManager.show/close while the bridge
+-- runs: pause before any widget appears, resume once the reader is topmost.
+function Pencil:patchUIManager()
+    if self._orig_show then return end
+    local orig_show = UIManager.show
+    local orig_close = UIManager.close
+    self._orig_show = orig_show
+    self._orig_close = orig_close
+    local plugin = self
+    self._wrapped_show = function(mgr, ...)
+        if plugin.pen_bridge_running then plugin:pausePen() end
+        return orig_show(mgr, ...)
+    end
+    self._wrapped_close = function(mgr, ...)
+        local ret = orig_close(mgr, ...)
+        if plugin.pen_bridge_running then plugin:schedulePenResume() end
+        return ret
+    end
+    UIManager.show = self._wrapped_show
+    UIManager.close = self._wrapped_close
+end
+
+function Pencil:unpatchUIManager()
+    if not self._orig_show then return end
+    -- restore only if our wrappers are still installed; if something else
+    -- patched on top, leave the chain intact (our wrappers become harmless
+    -- pass-throughs once pen_bridge_running is false)
+    if UIManager.show == self._wrapped_show then
+        UIManager.show = self._orig_show
+    end
+    if UIManager.close == self._wrapped_close then
+        UIManager.close = self._orig_close
+    end
+    self._orig_show = nil
+    self._orig_close = nil
+    self._wrapped_show = nil
+    self._wrapped_close = nil
+end
+
+-- pen must be re-anchored whenever the page geometry changes
+function Pencil:onViewRecalculate()
+    self:reanchorPen()
+end
+
+Pencil.onZoomUpdate = Pencil.onViewRecalculate
+Pencil.onSetRotationMode = Pencil.onViewRecalculate
+
+-- On Android the pause broadcast is RequestSuspend; flush queued strokes
+-- with the correct snapshot before the process is backgrounded.
+function Pencil:onRequestSuspend()
+    self:pausePen()
+end
+
+function Pencil:onResume()
+    -- MainActivity.onPause() force-stops raw drawing natively, so the java
+    -- session is gone regardless of what our flags claim; resync and restart
+    self.pen_active = false
+    self.pen_session_open = false
+    self:schedulePenResume()
+end
+
+function Pencil:onCloseWidget()
+    self:stopPenBridge()
 end
 
 -- Get the path to the plugin's log file
@@ -2167,6 +2577,9 @@ end
 function Pencil:onCloseDocument()
     logger.info("Pencil: onCloseDocument called, strokes count =", #self.strokes)
 
+    -- Stop raw pen input (also flushes any queued strokes)
+    self:stopPenBridge()
+
     -- Drop any scheduled debounced save - we save unconditionally below.
     self:cancelPendingSave()
     self.dirty_groups = nil
@@ -2201,6 +2614,8 @@ function Pencil:onCloseDocument()
 end
 
 function Pencil:onSuspend()
+    -- Flush queued strokes before sleep; onResume restarts the session.
+    self:pausePen()
     -- Same idea as onCloseDocument: don't lose a freshly drawn annotation
     -- across a device sleep.
     self:flushPendingCaptures()
@@ -2229,6 +2644,11 @@ function Pencil:onReaderReady()
         self:setupPenInput()
     end
 
+    -- Start raw pen input now that the reader is fully laid out
+    if self:isEnabled() then
+        self:startPenBridge()
+    end
+
     -- Lazy backfill: any group on the currently visible page that's missing
     -- an image (e.g. created in an older version, or capture was lost mid-
     -- session) gets re-captured now that ReaderView can paint the page.
@@ -2250,6 +2670,8 @@ end
 
 -- Handle page changes (paging mode)
 function Pencil:onPageUpdate(pageno)
+    -- Flush strokes through the old snapshot, then re-anchor to the new page
+    self:reanchorPen()
     -- Clear any in-progress stroke when page changes
     if self.current_stroke and #self.current_stroke.points >= 2 then
         -- Save the stroke before clearing. The inline saveStrokes below covers
@@ -2275,6 +2697,8 @@ end
 
 -- Handle position changes (rolling/scroll mode)
 function Pencil:onUpdatePos()
+    -- Flush strokes through the old snapshot, then re-anchor
+    self:reanchorPen()
     -- Clear any in-progress stroke when position changes
     if self.current_stroke and #self.current_stroke.points >= 2 then
         self:cancelPendingSave()
