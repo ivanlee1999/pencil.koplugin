@@ -1,92 +1,87 @@
-# pencil.koplugin
+# pencil.koplugin — Onyx Boox fork
 
-## Information
+Stylus handwriting annotation for KOReader on **Onyx Boox** devices, using the native Onyx
+pen SDK for hardware-latency ink. This is a fork of
+[mysticknits/pencil.koplugin](https://github.com/mysticknits/pencil.koplugin) (a Kobo
+plugin with software-rendered ink); the entire input and live-rendering layer has been
+replaced with a poll-based bridge to the Onyx `TouchHelper` raw-drawing API.
 
-This has been tested on:
+## How it differs from upstream
 
-- Kobo Libra Colour/Kobo Stylus 2/Epub format
+| | Upstream (Kobo) | This fork (Boox) |
+|---|---|---|
+| Input | evdev stylus interception (forked `input.lua`) | Onyx pen SDK via a JNI bridge in a forked `android-luajit-launcher` |
+| Live ink | software: per-point framebuffer writes + partial refreshes | hardware preview rendered by the SDK (native latency) |
+| PDF coordinates | screen pixels (breaks on zoom/rotation) | page space — strokes survive zoom, rotation, scroll |
+| EPUB coordinates | screen pixels + xpointer + rotation badges | unchanged |
+| Color/width | hold-pen-still popup picker (experimental) | menu submenus |
+| Devices | Kobo Libra Colour etc. | Onyx Boox, Android 10+ |
 
-**This will currently only work on Kobo devices! I will attempt to add other device support by request and at a later date**
+Kept from upstream: per-document storage (`pencil_strokes.lua` in the book's `.sdr`
+folder — v3 files from the Kobo version load unchanged), undo, eraser, annotation
+grouping, bookmark sync (experimental), the busted test suite.
 
-If you resize your book while reading it, your annotations will be WONKY. This is something I will eventually address but for now, get your book set before you start writing.
+## Requirements
 
-### Compatible with Koreader - Snowflake
+**A stock KOReader APK will not work.** The plugin needs the pen bridge from the forked
+launcher (`penStart`/`penStop`/`penFetchStrokes`/… JNI surface); on a stock build or
+non-Onyx hardware the plugin disables itself at load. The launcher fork lives as patches
+in the companion repo (`koboox`, `launcher/*.patch`) — apply them to
+`platform/android/luajit-launcher` in a KOReader checkout and build with
+`./kodev release android`. Requires Android 10+ (SDK floor of the Onyx pen SDK versions
+used).
 
-## Features
+## Install
 
-- **Pen tip**: Draw annotations on your ebooks
-- **Eraser end**: Flip your stylus over to erase strokes instantly
-- **Highlighter**: Hold the stylus side button and drag to highlight; tap the side button to toggle pencil/eraser
-- **Swap Eraser/Highlighter**: Reassign which side button acts as eraser vs. highlighter from the menu
-- **Undo**: Undo your last stroke or eraser action
-- **Clear strokes**: Clear annotations for the current page or the entire document
-- **Annotation grouping**: Strokes are automatically grouped into logical annotations based on timing and proximity
-- **Enable/disable toggle**: Turn the plugin on or off via the menu or a mapped gesture
-- **Per-document storage**: Annotations are saved with each book
-- **Input debug mode**: Log raw stylus events to help diagnose detection issues
+```bash
+adb push pencil.koplugin /sdcard/koreader/plugins/pencil.koplugin
+```
 
-## Instructions for Installation
+(or copy the `pencil.koplugin` directory into `koreader/plugins/` any other way), then
+fully restart KOReader.
 
-1. Download both the `pencil.koplugin` directory and the `input.lua` file from this repository.
-2. Replace the `/frontend/device/input.lua` with the downloaded file. This enables the plugin to intercept the stylus input, separate it from touch inputs, and detect the eraser end.
-3. Copy the `pencil.koplugin` directory into the `/plugins` directory of KOReader.
+## Use
 
-## Configuring the Pencil Plugin
+- **Tools (wrench) → Pencil → Enabled** toggles scribble input.
+- While enabled, the stylus draws directly on the page; finger touches keep working
+  normally (page turns, menus). Opening any menu or dialog suspends the pen and it
+  resumes when the reader is back on top.
+- Eraser: select in **Pencil → Tool**, or use the stylus's eraser end (delivered by the
+  SDK's erase channel). Erased ink disappears on the next repaint tick.
+- Stroke width / pen color: **Pencil → Stroke width / Pen color** (applies from the next
+  stroke; per-stroke style is preserved in the saved data).
+- Undo, clear page, clear all: in the Pencil menu; undo is also mappable as a gesture
+  (**Pencil: undo**).
 
-1. Enable the plugin from the Pencil menu (Top menu > More tools > Pencil > Enabled)
-2. If your stylus's side button mapping is reversed, toggle **Swap Eraser and Highlighter** in the Pencil menu
-3. Optionally map actions to gestures in Gesture Manager:
-   - **Pencil: toggle on/off** — enable or disable the plugin
-   - **Pencil: toggle pencil/eraser** — switch between tools
-   - **Pencil: select pencil** — switch to pencil
-   - **Pencil: select eraser** — switch to eraser
-   - **Pencil: undo** — undo last stroke or eraser action
+## Architecture (for developers)
 
-## Questions or Issues with the Plugin
+```
+Onyx TouchHelper (java, launcher fork)     this plugin (lua)
+  raw drawing session, hardware preview  ← penStart/penPause/penResume/penStop
+  stroke queue, JSON on pen-up           → 250 ms poll → ingestBatch()
+                                             ├─ paging: screen→page transform through a
+                                             │  per-session snapshot (lib/coords.lua)
+                                             ├─ rolling: screen coords (upstream model)
+                                             └─ endRawStroke fan-out: index, undo,
+                                                grouping, debounced save
+```
 
-If you have any questions or a feature request, please submit an issue in this repo.
-If you're experiencing issues with the plugin, please enable input debug mode in the Pencil menu, reproduce the issue, and include the debug log file in your issue report.
+The critical invariant: while raw drawing is enabled the SDK suppresses normal screen
+updates, so the pen is paused around **everything** KOReader paints — `UIManager.show`/
+`close` are wrapped while the bridge runs, and page turns / zoom / rotation / suspend
+re-anchor the session. Strokes are mapped through the view transform captured at session
+start, never the live one, so a page turn between pen-up and the next poll can't file
+ink under the wrong page.
 
-## Experimental Features
+## Tests
 
-Some features are still in development and are hidden behind an experimental toggle. You can find them under **Pencil menu > Experimental**.
+```bash
+busted spec/
+```
 
-### Color picker
+Pure logic (geometry, coordinate transforms, ingestion, grouping, erase) is covered
+without a KOReader environment. CI runs the suite on every push.
 
-When enabled, holding the pen still on the page opens a picker with 10 color options. When disabled, the pen stays on its last-saved color.
+## License
 
-**To enable:** Pencil menu > Experimental > Color picker
-
-### Pen width picker
-
-When enabled, the picker also shows pen width options (3, 5, 7, 9), rendered as black bars whose height previews the stroke thickness. **Requires the color picker to also be enabled.**
-
-**To enable:** Pencil menu > Experimental > Pen width picker
-
-### Bookmark Sync
-
-When enabled, the plugin automatically groups your pencil strokes into logical annotations (based on timing and proximity) and creates KOReader bookmarks for each one. This means annotated pages show up in the **Bookmarks menu**, so you can quickly navigate back to pages you've written on.
-
-**To enable:** Pencil menu > Experimental > Bookmark sync
-
-**What happens when you turn it on:**
-- Existing pencil annotations are grouped and bookmarks are created immediately
-- New strokes are grouped and bookmarked as you draw
-- Bookmarks appear in KOReader's Bookmarks menu as "Pencil annotation on page X"
-- Erasing or undoing strokes updates the bookmarks automatically
-
-**What happens when you turn it off:**
-- All pencil bookmarks are removed from the Bookmarks menu
-- Your pencil strokes and drawings are not affected — only the bookmarks are removed
-- Annotation groups are still tracked internally, so you won't lose any grouping data if you turn it back on
-
-## Features In the Pipeline
-
-1. Export of annotations
-2. Handling changing canvas size
-
-## Acknowledgements
-
-Eraser end detection based on techniques from [eraser.koplugin](https://github.com/SimonLiu423/eraser.koplugin) by SimonLiu.
-
-xoxo
+AGPL-3.0, same as upstream.
